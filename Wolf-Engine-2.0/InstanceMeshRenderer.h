@@ -56,8 +56,8 @@ namespace Wolf
                 BoundingSphere m_boundingSphere;
                 BoundingSphere m_parentGroupBoundingSphere;
 
-                uint32_t m_groupIdxAsParent;
-                uint32_t m_groupIdxAsChild;
+                uint32_t m_groupIdAsParent;
+                uint32_t m_groupIdAsChild;
 
                 int8_t m_coneAxis[3];
                 int8_t m_coneCutoff;
@@ -65,16 +65,20 @@ namespace Wolf
                 float m_lodError; // TODO: all meshlet in a same group have same lod error: move to meshlet group?
                 float m_parentLodError;
             };
-            std::vector<Meshlet> m_meshlets;
 
             struct MeshletGroup
             {
                 BoundingSphere m_boundingSphere;
                 std::array<uint32_t, 4> m_childrenMeshletIndices;
-                std::array<uint32_t, 4> m_parentMeshletIndices;
                 uint32_t m_hierarchyLevel;
             };
-            std::vector<MeshletGroup> m_meshletGroups;
+
+            struct Cluster
+            {
+                std::vector<Meshlet> m_meshlets;
+                std::vector<MeshletGroup> m_meshletGroups;
+            };
+            std::vector<Cluster> m_clusters;
 
             BoundingSphere m_boundingSphere;
             AABB m_AABB;
@@ -84,7 +88,7 @@ namespace Wolf
             MeshToRender(const ResourceNonOwner<const PipelineSet>& pipeline) : m_pipelineSet(pipeline) {}
         };
 
-        [[nodiscard]] uint32_t registerMesh(const MeshToRender& mesh, uint32_t* outFirstMeshletIdx = nullptr);
+        [[nodiscard]] uint32_t registerMesh(const MeshToRender& mesh, std::vector<uint32_t>* outFirstMeshletIndices = nullptr);
         void registerLODData(uint32_t meshIdx, uint32_t lodIdx, const MeshToRender::LOD& lod);
         void unregisterLODData(uint32_t meshIdx, uint32_t lodIdx) const;
         void registerMeshletData(uint32_t meshIdx, uint32_t globalMeshletIdx, const ResourceNonOwner<MeshInterface>& mesh);
@@ -117,20 +121,23 @@ namespace Wolf
         struct Feedback
         {
             uint32_t m_meshIdx;
-            uint32_t m_lodOrMeshletIdx;
+            uint32_t m_lodOrMeshletGroupId;
         };
         void swapFeedbacks(std::vector<Feedback>& outFeedbacks);
         uint32_t getLastUsedFrameIdx(uint32_t meshIdx, uint32_t lodIdx) const;
 
         uint32_t getUniqueTriangleRegisteredCount() const { return m_uniqueTriangleRegisteredCount; }
         uint32_t getTotalTriangleRegisteredCount() const { return m_totalTriangleRegisteredCount; }
+        uint32_t getCurrentMeshletCount() const { return m_currentMeshletCount; }
         uint32_t getInstanceRenderedCount() const { return m_instanceRenderedCount; }
         uint32_t getTriangleRenderedCount() const { return m_triangleRenderedCount; }
+        uint32_t getMeshletRenderedCount() const { return m_meshletRenderedCount; }
 
     private:
         static constexpr uint32_t MAX_INSTANCE_COUNT = 32'768;
         static constexpr uint32_t MAX_MESH_COUNT = 4096;
         static constexpr uint32_t MAX_MESHLET_COUNT = MAX_MESH_COUNT * 128;
+        static constexpr uint32_t MAX_CLUSTER_COUNT = MAX_MESH_COUNT * 32;
         static constexpr uint32_t MAX_MESHLET_GROUP_COUNT = MAX_MESH_COUNT * 32;
         static constexpr uint32_t MAX_BATCH_COUNT = 32;
         static constexpr uint32_t MAX_FEEDBACK_COUNT = 32;
@@ -187,12 +194,12 @@ namespace Wolf
             float m_parentLodError;
             uint32_t m_coneAxisAndCutoff;
             uint32_t m_vertexCount;
-            uint32_t m_groupIdxAsParent;
+            uint32_t m_groupIdAsParent;
 
             glm::vec4 m_boundingSphere;
             glm::vec4 m_parentGroupBoundingSphere;
 
-            uint32_t m_groupIdxAsChild;
+            uint32_t m_groupIdAsChild;
             uint32_t pd0;
             uint32_t pd1;
             uint32_t pd2;
@@ -203,7 +210,6 @@ namespace Wolf
             glm::vec4 m_boundingSphere;
 
             uint32_t m_childrenMeshletIndices[4];
-            uint32_t m_parentsMeshletIndices[4];
 
             uint32_t m_hierarchyLevel;
             glm::vec3 pad;
@@ -211,8 +217,8 @@ namespace Wolf
 
         struct MeshInfoMeshlets
         {
-            uint32_t m_meshletBaseIndex;
-            uint32_t m_meshletCount;
+            uint32_t m_clusterBaseIndex;
+            uint32_t m_clusterCount;
             uint32_t pad0;
             uint32_t pad1;
 
@@ -221,8 +227,19 @@ namespace Wolf
             glm::vec4 m_aabbMax;
         };
 
+        struct ClusterInfo
+        {
+            uint32_t m_meshletBaseIndex;
+            uint32_t m_meshletCount;
+            uint32_t m_meshletGroupBaseIndex;
+            uint32_t m_meshletGroupCount;
+        };
+
         ResourceUniqueOwner<Buffer> m_meshesInfoBuffer;
         uint32_t m_currentMeshCount = 0;
+
+        ResourceUniqueOwner<Buffer> m_clustersInfoBuffer;
+        uint32_t m_currentClusterCount = 0;
 
         ResourceUniqueOwner<Buffer> m_meshletsInfoBuffer;
         uint32_t m_currentMeshletCount = 0;
@@ -349,6 +366,7 @@ namespace Wolf
         // Add lists
         std::vector<MeshInfoLODs> m_meshesLODToAdd;
         std::vector<MeshInfoMeshlets> m_meshesMeshletsToAdd;
+        std::vector<ClusterInfo> m_clustersToAdd;
         std::vector<MeshletInfo> m_meshletsToAdd;
         std::vector<MeshletGroupInfo> m_meshletsGroupsToAdd;
         std::vector<CullingInstanceInfo> m_instancesToAdd;
@@ -439,5 +457,6 @@ namespace Wolf
         uint32_t m_totalTriangleRegisteredCount = 0; // multiplied by instance count
         uint32_t m_instanceRenderedCount = 0; // total instances rendered - including all batches and all cameras
         uint32_t m_triangleRenderedCount = 0; // total triangles rendered - including all batches and all cameras
+        uint32_t m_meshletRenderedCount = 0; // meshlet rendered count - including all cameras
     };
 }

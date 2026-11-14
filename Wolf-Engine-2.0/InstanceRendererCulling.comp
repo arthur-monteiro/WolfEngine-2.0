@@ -17,14 +17,25 @@ layout(std430, binding = 0) restrict buffer CullingInstancesBufferLayout
 #ifdef USE_MESHLET_HIERARCHY
 struct MeshInfo
 {
-    uint meshletBaseIndex;
-    uint meshletCount;
+    uint clusterBaseIndex;
+    uint clusterCount;
     uint pad0;
     uint pad1;
 
     vec4 boundingSphere;
     vec4 aabbMin;
     vec4 aabbMax;
+};
+struct ClusterInfo
+{
+    uint meshletBaseIndex;
+    uint meshletCount;
+    uint meshletGroupBaseIndex;
+    uint meshletGroupCount;
+};
+layout(std430, binding = 8) restrict buffer ClustersInfoBufferLayout
+{
+    ClusterInfo clustersInfo[];
 };
 #else
 struct LODInfo
@@ -363,15 +374,19 @@ void main()
 #endif
 
 #ifdef USE_MESHLET_HIERARCHY
-    uint outCommandIdx = atomicAdd(visibleMeshletCount, meshInfo.meshletCount);
-    uint groupCountX = (outCommandIdx + meshInfo.meshletCount) / 64 + 1;
-    atomicMax(outDrawCommandsBuffer.outDrawCommands.groupCountX, groupCountX);
-
-    for (uint meshletInternalIdx = 0; meshletInternalIdx < meshInfo.meshletCount; meshletInternalIdx++)
+    for (uint clusterIdx = 0; clusterIdx < meshInfo.clusterCount; clusterIdx++)
     {
-        outInstancesDataBuffer.outInstancesMeshlets[outCommandIdx + meshletInternalIdx].instanceIdx = instanceIdx;
-        outInstancesDataBuffer.outInstancesMeshlets[outCommandIdx + meshletInternalIdx].meshletIdx = meshInfo.meshletBaseIndex + meshletInternalIdx;
-        outInstancesDataBuffer.outInstancesMeshlets[outCommandIdx + meshletInternalIdx].meshIdx = cullingInstanceInfo.meshIdx;
+        ClusterInfo clusterInfo = clustersInfo[meshInfo.clusterBaseIndex + clusterIdx];
+        uint outCommandIdx = atomicAdd(visibleMeshletCount, clusterInfo.meshletCount);
+        uint groupCountX = (outCommandIdx + clusterInfo.meshletCount) / 64 + 1;
+        atomicMax(outDrawCommandsBuffer.outDrawCommands.groupCountX, groupCountX);
+
+        for (uint meshletInternalIdx = 0; meshletInternalIdx < clusterInfo.meshletCount; meshletInternalIdx++)
+        {
+            outInstancesDataBuffer.outInstancesMeshlets[outCommandIdx + meshletInternalIdx].instanceIdx = instanceIdx;
+            outInstancesDataBuffer.outInstancesMeshlets[outCommandIdx + meshletInternalIdx].meshletIdx = clusterInfo.meshletBaseIndex + meshletInternalIdx;
+            outInstancesDataBuffer.outInstancesMeshlets[outCommandIdx + meshletInternalIdx].meshIdx = cullingInstanceInfo.meshIdx;
+        }
     }
 
     atomicAdd(outDebugData.instanceCount, 1);

@@ -26,7 +26,7 @@ struct OutMeshletData
     uint indexCount;
     uint meshletIdx;
     uint groupMeshletIdx;
-    uint pad2;
+    uint clusterIdx;
 };
 layout(std430, binding = 1) restrict buffer OutInstancesBufferLayout
 {
@@ -47,8 +47,8 @@ layout(std430, binding = 2) restrict buffer MeshletInstancesBufferLayout
 
 struct MeshInfo
 {
-    uint meshletBaseIndex;
-    uint meshletCount;
+    uint clusterBaseIndex;
+    uint clusterCount;
     uint pad0;
     uint pad1;
 
@@ -85,12 +85,12 @@ struct MeshletInfo
     float parentLodError;
     uint coneAxisAndCutoff;
     uint vertexCount;
-    uint groupIdxAsParent;
+    uint groupIdAsParent;
 
     vec4 boundingSphere;
     vec4 parentGroupBoundingSphere;
 
-    uint groupIdxAsChild;
+    uint groupIdAsChild;
 };
 layout(std430, binding = 6) restrict buffer MeshletsInfoBufferLayout
 {
@@ -113,7 +113,6 @@ struct MeshletGroupInfo
 {
     vec4 boundingSphere;
     uint childrenMeshletIndices[4];
-    uint parentMeshletIndices[4];
     uint hierarchyLevel;
 };
 layout(std430, binding = 9) restrict buffer MeshletGroupsInfoBufferLayout
@@ -121,12 +120,48 @@ layout(std430, binding = 9) restrict buffer MeshletGroupsInfoBufferLayout
     MeshletGroupInfo meshletGroupsInfo[];
 };
 
+struct ClusterInfo
+{
+    uint meshletBaseIndex;
+    uint meshletCount;
+    uint meshletGroupBaseIndex;
+    uint meshletGroupCount;
+};
+layout(std430, binding =
+#if defined(MESH_STREAMING)
+    12
+#else
+    10
+#endif
+) restrict buffer ClustersInfoBufferLayout
+{
+    ClusterInfo clustersInfo[];
+};
+
+uint getClusterMeshletIndex(MeshInfo meshInfo, uint packedGroupId, uint localMeshletIdx)
+{
+    uint clusterIdx = packedGroupId >> 16;
+    ClusterInfo clusterInfo = clustersInfo[meshInfo.clusterBaseIndex + clusterIdx];
+    return clusterInfo.meshletBaseIndex + localMeshletIdx;
+}
+
+uint getMeshletGroupIndex(MeshInfo meshInfo, uint packedGroupId)
+{
+    if (packedGroupId == -1)
+        return -1;
+
+    uint clusterIdx = packedGroupId >> 16;
+    uint groupIdxInCluster = packedGroupId & 0xffff;
+    ClusterInfo clusterInfo = clustersInfo[meshInfo.clusterBaseIndex + clusterIdx];
+    return clusterInfo.meshletGroupBaseIndex + groupIdxInCluster;
+}
+
 #ifdef MESH_STREAMING
 const uint MAX_FEEDBACK_COUNT = 32;
 struct Feedback
 {
     uint meshIdx;
-    uint meshletIdx;
+    uint groupId;
 };
 layout(std430, binding = 10) restrict buffer OutStreamingFeedbacksLayout
 {
@@ -268,6 +303,9 @@ void main()
     MeshletInfo meshletInfo = meshletsInfo[meshletInstancesDataBuffer.meshletInstancesData[invocationIdx].meshletIdx];
     uint instanceIdx = meshletInstancesDataBuffer.meshletInstancesData[invocationIdx].instanceIdx;
     CullingInstanceInfo cullingInstanceInfo = cullingInstancesInfo[instanceIdx];
+    MeshInfo meshInfo = meshesInfo[meshletInstancesDataBuffer.meshletInstancesData[invocationIdx].meshIdx];
+    uint groupIdxAsParent = getMeshletGroupIndex(meshInfo, meshletInfo.groupIdAsParent);
+    uint groupIdxAsChild = getMeshletGroupIndex(meshInfo, meshletInfo.groupIdAsChild);
 
     float sx = dot(cullingInstanceInfo.transform[0].xyz, cullingInstanceInfo.transform[0].xyz);
     float sy = dot(cullingInstanceInfo.transform[1].xyz, cullingInstanceInfo.transform[1].xyz);
@@ -277,10 +315,10 @@ void main()
     float projectionFactor = computeProjectionFactor();
 
     // Finding a group idx for the meshlet: it's either a child or a parent (or both)
-    uint validGroupIdx = meshletInfo.groupIdxAsParent;
+    uint validGroupIdx = groupIdxAsParent;
     if (validGroupIdx == -1)
     {
-        validGroupIdx = meshletInfo.groupIdxAsChild;
+        validGroupIdx = groupIdxAsChild;
     }
     MeshletGroupInfo meshletGroupInfo = meshletGroupsInfo[validGroupIdx];
 
@@ -315,9 +353,9 @@ void main()
     bool isQualityEnough = meshletInfo.lodError <= currentError;
     bool isParentQualityNotEnough = meshletInfo.parentLodError > parentCurrentError;
 
-    if (pc.debugDrawMeshletHierarchyLevel != -1 && meshletInfo.groupIdxAsChild != -1)
+    if (pc.debugDrawMeshletHierarchyLevel != -1 && groupIdxAsChild != -1)
     {
-        MeshletGroupInfo meshletGroupAsChildInfo = meshletGroupsInfo[meshletInfo.groupIdxAsChild];
+        MeshletGroupInfo meshletGroupAsChildInfo = meshletGroupsInfo[groupIdxAsChild];
         if (meshletGroupAsChildInfo.hierarchyLevel == pc.debugDrawMeshletHierarchyLevel)
         {
             isQualityEnough = true;
@@ -329,9 +367,9 @@ void main()
             isParentQualityNotEnough = false;
         }
     }
-    if (pc.debugMeshletDrawGroupIdx != -1 && ((pc.debugUseParentGroup == 0 && meshletInfo.groupIdxAsChild != -1) ||(pc.debugUseParentGroup == 1 && meshletInfo.groupIdxAsParent != -1)))
+    if (pc.debugMeshletDrawGroupIdx != -1 && ((pc.debugUseParentGroup == 0 && groupIdxAsChild != -1) ||(pc.debugUseParentGroup == 1 && groupIdxAsParent != -1)))
     {
-        if ((pc.debugUseParentGroup == 0 && meshletInfo.groupIdxAsChild == pc.debugMeshletDrawGroupIdx) || (pc.debugUseParentGroup == 1 && meshletInfo.groupIdxAsParent == pc.debugMeshletDrawGroupIdx))
+        if ((pc.debugUseParentGroup == 0 && groupIdxAsChild == pc.debugMeshletDrawGroupIdx) || (pc.debugUseParentGroup == 1 && groupIdxAsParent == pc.debugMeshletDrawGroupIdx))
         {
             isQualityEnough = true;
             isParentQualityNotEnough = true;
@@ -346,13 +384,13 @@ void main()
 
     if (isQualityEnough && isParentQualityNotEnough)
     {
-        if (meshletInfo.groupIdxAsChild == -1)
+        if (groupIdxAsChild == -1)
         {
             shouldRender = true;
         }
         else
         {
-            MeshletGroupInfo meshletGroupAsChildInfo = meshletGroupsInfo[meshletInfo.groupIdxAsChild];
+            MeshletGroupInfo meshletGroupAsChildInfo = meshletGroupsInfo[groupIdxAsChild];
 
             bool hasNotLoadedSibling = false;
             uint notLoadedMeshletIdx = -1;
@@ -362,13 +400,13 @@ void main()
                 if (childMeshlet == -1)
                     break;
 
-                MeshInfo meshInfo = meshesInfo[meshletInstancesDataBuffer.meshletInstancesData[invocationIdx].meshIdx];
-                MeshletInfo childMeshletInfo = meshletsInfo[childMeshlet + meshInfo.meshletBaseIndex];
+                uint globalMeshletIdx = getClusterMeshletIndex(meshInfo, meshletInfo.groupIdAsChild, childMeshlet);
+                MeshletInfo childMeshletInfo = meshletsInfo[globalMeshletIdx];
 
                 if (childMeshletInfo.vertexOffset == -1)
                 {
                     hasNotLoadedSibling = true;
-                    notLoadedMeshletIdx = childMeshlet;
+                    notLoadedMeshletIdx = globalMeshletIdx;
                     break;
                 }
             }
@@ -384,9 +422,7 @@ void main()
                 if (feedbackCount < MAX_FEEDBACK_COUNT)
                 {
                     outStreamingFeedbacksBuffer.outFeedbacks[feedbackCount].meshIdx = cullingInstanceInfo.meshIdx;
-
-                    MeshInfo meshInfo = meshesInfo[meshletInstancesDataBuffer.meshletInstancesData[invocationIdx].meshIdx];
-                    outStreamingFeedbacksBuffer.outFeedbacks[feedbackCount].meshletIdx = meshletInstancesDataBuffer.meshletInstancesData[invocationIdx].meshletIdx - meshInfo.meshletBaseIndex;
+                    outStreamingFeedbacksBuffer.outFeedbacks[feedbackCount].groupId = meshletInfo.groupIdAsChild;
                 }
     #endif
                 return;
@@ -397,10 +433,10 @@ void main()
     {
         return;
     }
-    else if (!isQualityEnough && meshletInfo.vertexOffset != -1 && meshletInfo.groupIdxAsParent != -1)
+    else if (!isQualityEnough && meshletInfo.vertexOffset != -1 && groupIdxAsParent != -1)
     {
         // Check if children are loaded
-        MeshletGroupInfo meshletGroupAsParentInfo = meshletGroupsInfo[meshletInfo.groupIdxAsParent];
+        MeshletGroupInfo meshletGroupAsParentInfo = meshletGroupsInfo[groupIdxAsParent];
 
         bool hasNotLoadedChild = false;
         for (uint i = 0; i < 4; ++i)
@@ -409,8 +445,7 @@ void main()
             if (childMeshlet == -1)
                 break;
 
-            MeshInfo meshInfo = meshesInfo[meshletInstancesDataBuffer.meshletInstancesData[invocationIdx].meshIdx];
-            MeshletInfo childMeshletInfo = meshletsInfo[childMeshlet + meshInfo.meshletBaseIndex];
+            MeshletInfo childMeshletInfo = meshletsInfo[getClusterMeshletIndex(meshInfo, meshletInfo.groupIdAsParent, childMeshlet)];
 
             if (childMeshletInfo.vertexOffset == -1)
             {
@@ -421,9 +456,9 @@ void main()
 
         if (hasNotLoadedChild)
         {
-            if (meshletInfo.groupIdxAsChild != -1)
+            if (groupIdxAsChild != -1)
             {
-                MeshletGroupInfo meshletGroupAsChildInfo = meshletGroupsInfo[meshletInfo.groupIdxAsChild];
+                MeshletGroupInfo meshletGroupAsChildInfo = meshletGroupsInfo[groupIdxAsChild];
 
                 bool hasNotLoadedSibling = false;
                 for (uint i = 0; i < 4; ++i)
@@ -432,8 +467,7 @@ void main()
                     if (childMeshlet2 == -1)
                         break;
 
-                    MeshInfo meshInfo = meshesInfo[meshletInstancesDataBuffer.meshletInstancesData[invocationIdx].meshIdx];
-                    MeshletInfo childMeshletInfo2 = meshletsInfo[childMeshlet2 + meshInfo.meshletBaseIndex];
+                    MeshletInfo childMeshletInfo2 = meshletsInfo[getClusterMeshletIndex(meshInfo, meshletInfo.groupIdAsChild, childMeshlet2)];
 
                     if (childMeshletInfo2.vertexOffset == -1)
                     {
@@ -454,7 +488,7 @@ void main()
 
     if (shouldRender && pc.debugDrawMeshletHierarchyLevel != -1)
     {
-        MeshletGroupInfo meshletGroupAsChildInfo = meshletGroupsInfo[meshletInfo.groupIdxAsChild];
+        MeshletGroupInfo meshletGroupAsChildInfo = meshletGroupsInfo[groupIdxAsChild];
         if (meshletGroupAsChildInfo.hierarchyLevel != pc.debugDrawMeshletHierarchyLevel)
         {
             shouldRender = false;
@@ -462,7 +496,7 @@ void main()
     }
     else if (shouldRender && pc.debugMeshletDrawGroupIdx != -1)
     {
-        if ((pc.debugUseParentGroup == 0 && meshletInfo.groupIdxAsChild != pc.debugMeshletDrawGroupIdx) || (pc.debugUseParentGroup == 1 && meshletInfo.groupIdxAsParent != pc.debugMeshletDrawGroupIdx))
+        if ((pc.debugUseParentGroup == 0 && groupIdxAsChild != pc.debugMeshletDrawGroupIdx) || (pc.debugUseParentGroup == 1 && groupIdxAsParent != pc.debugMeshletDrawGroupIdx))
         {
             shouldRender = false;
         }
@@ -488,7 +522,8 @@ void main()
                 outMeshletDataBuffers[batchIdx].outMeshletData[targetCommandIdx].indexCount = meshletInfo.indexCount;
                 outMeshletDataBuffers[batchIdx].outMeshletData[targetCommandIdx].vertexCount = meshletInfo.vertexCount;
                 outMeshletDataBuffers[batchIdx].outMeshletData[targetCommandIdx].meshletIdx = meshletInstancesDataBuffer.meshletInstancesData[invocationIdx].meshletIdx;
-                outMeshletDataBuffers[batchIdx].outMeshletData[targetCommandIdx].groupMeshletIdx = (pc.debugUseParentGroup == 1 ? meshletInfo.groupIdxAsParent : meshletInfo.groupIdxAsChild);
+                outMeshletDataBuffers[batchIdx].outMeshletData[targetCommandIdx].groupMeshletIdx = (pc.debugUseParentGroup == 1 ? groupIdxAsParent : groupIdxAsChild);
+                outMeshletDataBuffers[batchIdx].outMeshletData[targetCommandIdx].clusterIdx = meshletInfo.groupIdAsChild >> 16;
             }
         }
     }

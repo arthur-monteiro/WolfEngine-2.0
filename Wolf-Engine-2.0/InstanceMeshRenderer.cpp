@@ -42,6 +42,10 @@ Wolf::InstanceMeshRenderer::InstanceMeshRenderer(ShaderList& shaderList, const R
         m_cullInstancesDescriptorSetLayoutGenerator.addStorageBuffer(ShaderStageFlagBits::COMPUTE, 8); // latest frame idx
     }
     m_cullInstancesDescriptorSetLayoutGenerator.addStorageBuffer(ShaderStageFlagBits::COMPUTE, (g_configuration->getUseMeshStreaming() && !g_configuration->getUseMeshlets()) ? 9 : 7); // debug buffer
+    if (g_configuration->getUseMeshlets())
+    {
+        m_cullInstancesDescriptorSetLayoutGenerator.addStorageBuffer(ShaderStageFlagBits::COMPUTE, 8); // clustersInfo
+    }
     m_cullInstancesDescriptorSetLayout.reset(DescriptorSetLayout::createDescriptorSetLayout(m_cullInstancesDescriptorSetLayoutGenerator.getDescriptorLayouts()));
 
     if (g_configuration->getUseMeshlets())
@@ -61,6 +65,7 @@ Wolf::InstanceMeshRenderer::InstanceMeshRenderer(ShaderList& shaderList, const R
             m_cullMeshletsDescriptorSetLayoutGenerator.addStorageBuffer(ShaderStageFlagBits::COMPUTE, 10); // feedbacks buffer
             m_cullMeshletsDescriptorSetLayoutGenerator.addStorageBuffer(ShaderStageFlagBits::COMPUTE, 11); // used loaded meshlets
         }
+        m_cullMeshletsDescriptorSetLayoutGenerator.addStorageBuffer(ShaderStageFlagBits::COMPUTE, g_configuration->getUseMeshStreaming() ? 12 : 10); // clustersInfo
         m_cullMeshletsDescriptorSetLayout.reset(DescriptorSetLayout::createDescriptorSetLayout(m_cullMeshletsDescriptorSetLayoutGenerator.getDescriptorLayouts()));
     }
 
@@ -205,6 +210,9 @@ Wolf::InstanceMeshRenderer::InstanceMeshRenderer(ShaderList& shaderList, const R
 
     if (g_configuration->getUseMeshlets())
     {
+        m_clustersInfoBuffer.reset(Buffer::createBuffer(MAX_CLUSTER_COUNT * sizeof(ClusterInfo), VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT));
+        m_clustersInfoBuffer->setName("Clusters info (InstanceMeshRenderer::m_clustersInfoBuffer)");
+
         m_meshletsInfoBuffer.reset(Buffer::createBuffer(MAX_MESHLET_COUNT * sizeof(MeshletInfo), VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT));
         m_meshletsInfoBuffer->setName("Meshlets info (InstanceMeshRenderer::m_meshletsInfoBuffer)");
         m_meshletsInfoBuffer->registerUsageCallback([this]() { return static_cast<float>(m_currentMeshletCount) / static_cast<float>(MAX_MESHLET_COUNT); });
@@ -274,11 +282,13 @@ void Wolf::InstanceMeshRenderer::moveToNextFrame()
 
     std::vector<MeshInfoLODs> meshesLODToAdd;
     std::vector<MeshInfoMeshlets> meshesMeshletsToAdd;
+    std::vector<ClusterInfo> clustersToAdd;
     std::vector<MeshletInfo> meshletsToAdd;
     std::vector<MeshletGroupInfo> meshletGroupsToAdd;
     std::vector<uint32_t> rootMeshletsToAdd;
 
     uint32_t meshCountBeforeAdd = m_currentMeshCount;
+    uint32_t clusterCountBeforeAdd = m_currentClusterCount;
     uint32_t meshletCountBeforeAdd = m_currentMeshletCount;
     uint32_t meshletGroupCountBeforeAdd = m_currentMeshletGroupCount;
 
@@ -286,6 +296,9 @@ void Wolf::InstanceMeshRenderer::moveToNextFrame()
     {
         m_meshesMeshletsToAdd.swap(meshesMeshletsToAdd);
         m_currentMeshCount += meshesMeshletsToAdd.size();
+
+        m_clustersToAdd.swap(clustersToAdd);
+        m_currentClusterCount += clustersToAdd.size();
 
         m_meshletsToAdd.swap(meshletsToAdd);
         m_currentMeshletCount += meshletsToAdd.size();
@@ -318,6 +331,12 @@ void Wolf::InstanceMeshRenderer::moveToNextFrame()
         {
             m_gpuDataTransfersManager->pushDataToGPUBuffer(meshesMeshletsToAdd.data(), meshesMeshletsToAdd.size() * sizeof(meshesMeshletsToAdd[0]), m_meshesInfoBuffer.createNonOwnerResource(),
                 meshCountBeforeAdd * sizeof(meshesMeshletsToAdd[0]));
+        }
+
+        if (!clustersToAdd.empty())
+        {
+            m_gpuDataTransfersManager->pushDataToGPUBuffer(clustersToAdd.data(), clustersToAdd.size() * sizeof(clustersToAdd[0]), m_clustersInfoBuffer.createNonOwnerResource(),
+                clusterCountBeforeAdd * sizeof(clustersToAdd[0]));
         }
 
         if (!meshletsToAdd.empty())
@@ -390,6 +409,7 @@ void Wolf::InstanceMeshRenderer::moveToNextFrame()
         const ReadbackDebugData* debugData = static_cast<const ReadbackDebugData*>(m_readbackDebugDataReadableBuffer->getBuffer(bufferIdx).map());
         m_instanceRenderedCount = debugData->m_instanceCount;
         m_triangleRenderedCount = debugData->m_primitiveCount / 3;
+        m_meshletRenderedCount = debugData->m_meshletPassingCullingCount;
 
         m_gpuDataTransfersManager->requestGPUBufferReadbackRecord(m_readbackDebugDataBuffer.createNonOwnerResource(), 0, m_readbackDebugDataReadableBuffer.createNonOwnerResource(),
             m_readbackDebugDataBuffer->getSize());
@@ -403,6 +423,7 @@ void Wolf::InstanceMeshRenderer::clear()
     m_mutex.lock();
 
     m_currentMeshCount = 0;
+    m_currentClusterCount = 0;
 
     m_currentInstanceCount = 0;
     CullingUniformData cullingUniformData{};
@@ -597,12 +618,73 @@ void Wolf::InstanceMeshRenderer::submit(const SubmitContext& context)
     m_commandBuffer->submit(waitSemaphores, signalSemaphores, nullptr);
 }
 
-uint32_t Wolf::InstanceMeshRenderer::registerMesh(const MeshToRender& mesh, uint32_t* outFirstMeshletIdx)
+uint32_t Wolf::InstanceMeshRenderer::registerMesh(const MeshToRender& mesh, std::vector<uint32_t>* outFirstMeshletIndices)
 {
     uint32_t meshIdx = -1;
 
     if (g_configuration->getUseMeshlets())
     {
+        constexpr uint32_t MAX_PACKED_INDEX_COUNT = std::numeric_limits<uint16_t>::max();
+        if (mesh.m_clusters.empty() || mesh.m_clusters.size() > MAX_PACKED_INDEX_COUNT)
+        {
+            Debug::sendCriticalError("Mesh cluster count is out of bounds");
+        }
+
+        size_t totalMeshletCount = 0;
+        size_t totalMeshletGroupCount = 0;
+        for (uint32_t clusterIdx = 0; clusterIdx < mesh.m_clusters.size(); ++clusterIdx)
+        {
+            const MeshToRender::Cluster& cluster = mesh.m_clusters[clusterIdx];
+            if (cluster.m_meshletGroups.size() > MAX_PACKED_INDEX_COUNT)
+            {
+                Debug::sendCriticalError("Meshlet group count in cluster is out of bounds");
+            }
+
+            totalMeshletCount += cluster.m_meshlets.size();
+            totalMeshletGroupCount += cluster.m_meshletGroups.size();
+
+            for (const MeshToRender::Meshlet& meshlet : cluster.m_meshlets)
+            {
+                const auto validateGroupId = [clusterIdx, &cluster](uint32_t groupId)
+                {
+                    if (groupId == -1)
+                        return;
+
+                    uint32_t groupClusterIdx = groupId >> 16;
+                    uint32_t groupIdx = groupId & 0xffff;
+                    if (groupClusterIdx != clusterIdx || groupIdx >= cluster.m_meshletGroups.size() ||
+                        (groupClusterIdx == std::numeric_limits<uint16_t>::max() && groupIdx == std::numeric_limits<uint16_t>::max()))
+                    {
+                        Debug::sendCriticalError("Meshlet group id does not reference a group in its cluster");
+                    }
+                };
+                validateGroupId(meshlet.m_groupIdAsChild);
+                if (meshlet.m_groupIdAsParent == -1 && meshlet.m_groupIdAsChild == -1)
+                {
+                    Debug::sendCriticalError("Meshlet has no parent or child group");
+                }
+            }
+
+            for (const MeshToRender::MeshletGroup& group : cluster.m_meshletGroups)
+            {
+                for (uint32_t childMeshletIdx : group.m_childrenMeshletIndices)
+                {
+                    if (childMeshletIdx != -1 && childMeshletIdx >= cluster.m_meshlets.size())
+                    {
+                        Debug::sendCriticalError("Meshlet group child index is out of bounds for its cluster");
+                    }
+                }
+            }
+        }
+        if (totalMeshletCount == 0)
+        {
+            Debug::sendCriticalError("Mesh has no meshlets");
+        }
+        if (totalMeshletGroupCount == 0)
+        {
+            Debug::sendCriticalError("Mesh has no meshlet groups");
+        }
+
         m_mutex.lock();
 
         meshIdx = m_currentMeshCount + m_meshesMeshletsToAdd.size();
@@ -613,70 +695,87 @@ uint32_t Wolf::InstanceMeshRenderer::registerMesh(const MeshToRender& mesh, uint
 
         MeshInfoMeshlets& meshInfo = m_meshesMeshletsToAdd.emplace_back();
 
-        meshInfo.m_meshletBaseIndex = m_currentMeshletCount + m_meshletsToAdd.size();
-        meshInfo.m_meshletCount = mesh.m_meshlets.size();
+        meshInfo.m_clusterBaseIndex = m_currentClusterCount + m_clustersToAdd.size();
+        meshInfo.m_clusterCount = static_cast<uint32_t>(mesh.m_clusters.size());
+        if (static_cast<size_t>(meshInfo.m_clusterBaseIndex) + meshInfo.m_clusterCount > MAX_CLUSTER_COUNT ||
+            m_currentMeshletCount + m_meshletsToAdd.size() + totalMeshletCount > MAX_MESHLET_COUNT ||
+            m_currentMeshletGroupCount + m_meshletsGroupsToAdd.size() + totalMeshletGroupCount > MAX_MESHLET_GROUP_COUNT)
+        {
+            Debug::sendCriticalError("Meshlet cluster, meshlet, or group capacity exceeded");
+        }
 
         uint64_t bufferSetHash = 0;
         NullableResourceNonOwner<Buffer> validVertexBuffer;
         NullableResourceNonOwner<Buffer> validIndexBuffer;
 
-        if (outFirstMeshletIdx != nullptr)
+        for (uint32_t clusterIdx = 0; clusterIdx < mesh.m_clusters.size(); ++clusterIdx)
         {
-            *outFirstMeshletIdx = m_meshletsToAdd.size() + m_currentMeshletCount;
-        }
-
-        for (uint32_t meshletIdx = 0; meshletIdx < mesh.m_meshlets.size(); meshletIdx++)
-        {
-            const NullableResourceNonOwner<MeshInterface>& meshletMesh = mesh.m_meshlets[meshletIdx].m_mesh;
-            MeshletInfo& meshletInfo = m_meshletsToAdd.emplace_back();
-
-            meshletInfo.m_lodError = mesh.m_meshlets[meshletIdx].m_lodError;
-            meshletInfo.m_parentLodError = mesh.m_meshlets[meshletIdx].m_parentLodError;
-            meshletInfo.m_boundingSphere = glm::vec4(mesh.m_meshlets[meshletIdx].m_boundingSphere.getCenter(), mesh.m_meshlets[meshletIdx].m_boundingSphere.getRadius());
-            meshletInfo.m_groupIdxAsParent = mesh.m_meshlets[meshletIdx].m_groupIdxAsParent == -1 ? -1 : mesh.m_meshlets[meshletIdx].m_groupIdxAsParent + m_meshletsGroupsToAdd.size() + m_currentMeshletGroupCount;
-            meshletInfo.m_groupIdxAsChild = mesh.m_meshlets[meshletIdx].m_groupIdxAsChild == -1 ? -1 : mesh.m_meshlets[meshletIdx].m_groupIdxAsChild + m_meshletsGroupsToAdd.size() + m_currentMeshletGroupCount;
-            meshletInfo.m_parentGroupBoundingSphere = glm::vec4(mesh.m_meshlets[meshletIdx].m_parentGroupBoundingSphere.getCenter(), mesh.m_meshlets[meshletIdx].m_parentGroupBoundingSphere.getRadius());
-            meshletInfo.m_coneAxisAndCutoff = 0;
-            meshletInfo.m_coneAxisAndCutoff |= static_cast<uint8_t>(mesh.m_meshlets[meshletIdx].m_coneAxis[0]) << 0;
-            meshletInfo.m_coneAxisAndCutoff |= static_cast<uint8_t>(mesh.m_meshlets[meshletIdx].m_coneAxis[1]) << 8;
-            meshletInfo.m_coneAxisAndCutoff |= static_cast<uint8_t>(mesh.m_meshlets[meshletIdx].m_coneAxis[2]) << 16;
-            meshletInfo.m_coneAxisAndCutoff |= static_cast<uint8_t>(mesh.m_meshlets[meshletIdx].m_coneCutoff) << 24;
-
-            if (meshletMesh)
+            if (outFirstMeshletIndices != nullptr)
             {
-                validVertexBuffer = meshletMesh->getVertexBuffer();
-                validIndexBuffer = meshletMesh->getIndexBuffer();
+                outFirstMeshletIndices->at(clusterIdx) = m_meshletsToAdd.size() + m_currentMeshletCount;
+            }
 
-                meshletInfo.m_indexCount = meshletMesh->getIndexCount();
-                meshletInfo.m_vertexOffset = meshletMesh->getVertexBufferOffset() / std::max(meshletMesh->getVertexSize(), 1u);
-                meshletInfo.m_vertexCount = meshletMesh->getVertexCount();
-                meshletInfo.m_indexOffset = meshletMesh->getIndexBufferOffset() / std::max(meshletMesh->getIndexSize(), 1u);
+            const MeshToRender::Cluster& cluster = mesh.m_clusters[clusterIdx];
 
-                if (meshletIdx == 0 || bufferSetHash == 0)
+            ClusterInfo& clusterInfo = m_clustersToAdd.emplace_back();
+            clusterInfo.m_meshletBaseIndex = m_currentMeshletCount + static_cast<uint32_t>(m_meshletsToAdd.size());
+            clusterInfo.m_meshletCount = static_cast<uint32_t>(cluster.m_meshlets.size());
+            clusterInfo.m_meshletGroupBaseIndex = m_currentMeshletGroupCount + static_cast<uint32_t>(m_meshletsGroupsToAdd.size());
+            clusterInfo.m_meshletGroupCount = static_cast<uint32_t>(cluster.m_meshletGroups.size());
+
+            for (const MeshToRender::Meshlet& meshlet : cluster.m_meshlets)
+            {
+                const NullableResourceNonOwner<MeshInterface>& meshletMesh = meshlet.m_mesh;
+                MeshletInfo& meshletInfo = m_meshletsToAdd.emplace_back();
+
+                meshletInfo.m_lodError = meshlet.m_lodError;
+                meshletInfo.m_parentLodError = meshlet.m_parentLodError;
+                meshletInfo.m_boundingSphere = glm::vec4(meshlet.m_boundingSphere.getCenter(), meshlet.m_boundingSphere.getRadius());
+                meshletInfo.m_groupIdAsParent = meshlet.m_groupIdAsParent;
+                meshletInfo.m_groupIdAsChild = meshlet.m_groupIdAsChild;
+                meshletInfo.m_parentGroupBoundingSphere = glm::vec4(meshlet.m_parentGroupBoundingSphere.getCenter(), meshlet.m_parentGroupBoundingSphere.getRadius());
+                meshletInfo.m_coneAxisAndCutoff = 0;
+                meshletInfo.m_coneAxisAndCutoff |= static_cast<uint8_t>(meshlet.m_coneAxis[0]) << 0;
+                meshletInfo.m_coneAxisAndCutoff |= static_cast<uint8_t>(meshlet.m_coneAxis[1]) << 8;
+                meshletInfo.m_coneAxisAndCutoff |= static_cast<uint8_t>(meshlet.m_coneAxis[2]) << 16;
+                meshletInfo.m_coneAxisAndCutoff |= static_cast<uint8_t>(meshlet.m_coneCutoff) << 24;
+
+                if (meshletMesh)
                 {
-                    bufferSetHash = computeHash(meshletMesh);
+                    validVertexBuffer = meshletMesh->getVertexBuffer();
+                    validIndexBuffer = meshletMesh->getIndexBuffer();
+
+                    meshletInfo.m_indexCount = meshletMesh->getIndexCount();
+                    meshletInfo.m_vertexOffset = meshletMesh->getVertexBufferOffset() / std::max(meshletMesh->getVertexSize(), 1u);
+                    meshletInfo.m_vertexCount = meshletMesh->getVertexCount();
+                    meshletInfo.m_indexOffset = meshletMesh->getIndexBufferOffset() / std::max(meshletMesh->getIndexSize(), 1u);
+
+                    if (!validVertexBuffer || bufferSetHash == 0)
+                    {
+                        bufferSetHash = computeHash(meshletMesh);
+                    }
+                    else if (bufferSetHash != computeHash(meshletMesh))
+                    {
+                        Debug::sendCriticalError("All meshlets must share the same buffers");
+                    }
                 }
-                else if (bufferSetHash != computeHash(meshletMesh))
+                else
                 {
-                    Debug::sendCriticalError("All meshlets must share the same buffers");
+                    meshletInfo.m_vertexOffset = -1;
                 }
             }
-            else
-            {
-                meshletInfo.m_vertexOffset = -1;
-            }
-        }
 
-        for (uint32_t meshletGroupIdx = 0; meshletGroupIdx < mesh.m_meshletGroups.size(); meshletGroupIdx++)
-        {
-            MeshletGroupInfo& meshletGroupInfo = m_meshletsGroupsToAdd.emplace_back();
-
-            meshletGroupInfo.m_boundingSphere = glm::vec4(mesh.m_meshletGroups[meshletGroupIdx].m_boundingSphere.getCenter(), mesh.m_meshletGroups[meshletGroupIdx].m_boundingSphere.getRadius());
-            for (uint32_t i = 0; i < mesh.m_meshletGroups[meshletGroupIdx].m_childrenMeshletIndices.size(); i++)
+            for (const MeshToRender::MeshletGroup& meshletGroup : cluster.m_meshletGroups)
             {
-                meshletGroupInfo.m_childrenMeshletIndices[i] = mesh.m_meshletGroups[meshletGroupIdx].m_childrenMeshletIndices[i];
+                MeshletGroupInfo& meshletGroupInfo = m_meshletsGroupsToAdd.emplace_back();
+
+                meshletGroupInfo.m_boundingSphere = glm::vec4(meshletGroup.m_boundingSphere.getCenter(), meshletGroup.m_boundingSphere.getRadius());
+                for (uint32_t i = 0; i < meshletGroup.m_childrenMeshletIndices.size(); ++i)
+                {
+                    meshletGroupInfo.m_childrenMeshletIndices[i] = meshletGroup.m_childrenMeshletIndices[i];
+                }
+                meshletGroupInfo.m_hierarchyLevel = meshletGroup.m_hierarchyLevel;
             }
-            meshletGroupInfo.m_hierarchyLevel = mesh.m_meshletGroups[meshletGroupIdx].m_hierarchyLevel;
         }
 
         meshInfo.m_boundingSphere = glm::vec4(mesh.m_boundingSphere.getCenter(), mesh.m_boundingSphere.getRadius());
@@ -692,7 +791,7 @@ uint32_t Wolf::InstanceMeshRenderer::registerMesh(const MeshToRender& mesh, uint
         meshCacheData.m_bufferSetHash = bufferSetHash;
         meshCacheData.m_vertexBuffer = validVertexBuffer;
         meshCacheData.m_indexBuffer = validIndexBuffer;
-        meshCacheData.m_indexCount = 0; //mesh.m_meshlets[0].m_mesh->getIndexCount();
+        meshCacheData.m_indexCount = 0; // Meshlet count is tracked separately.
         if (meshIdx != m_meshesCacheData.size() - 1)
         {
             Debug::sendCriticalError("Missmatch between GPU scene description and CPU cache data");
@@ -1291,6 +1390,10 @@ void Wolf::InstanceMeshRenderer::initResourcesForBatch(uint32_t batchIdx)
                 }
 
                 descriptorSetGenerator.setBuffer((g_configuration->getUseMeshStreaming() && !g_configuration->getUseMeshlets()) ? 9 : 7, *m_readbackDebugDataBuffer);
+                if (g_configuration->getUseMeshlets())
+                {
+                    descriptorSetGenerator.setBuffer(8, *m_clustersInfoBuffer);
+                }
 
                 perCullingCamera->m_cullingInstancesDescriptorSet.reset(DescriptorSet::createDescriptorSet(*m_cullInstancesDescriptorSetLayout));
                 perCullingCamera->m_cullingInstancesDescriptorSet->update(descriptorSetGenerator.getDescriptorSetCreateInfo());
@@ -1338,6 +1441,7 @@ void Wolf::InstanceMeshRenderer::initResourcesForBatch(uint32_t batchIdx)
                     descriptorSetGenerator.setBuffer(10, *m_feedbackBuffer);
                     descriptorSetGenerator.setBuffer(11, *m_usedLoadedMeshletsBuffer);
                 }
+                descriptorSetGenerator.setBuffer(g_configuration->getUseMeshStreaming() ? 12 : 10, *m_clustersInfoBuffer);
 
                 perCullingCamera->m_cullingMeshletsDescriptorSet.reset(DescriptorSet::createDescriptorSet(*m_cullMeshletsDescriptorSetLayout));
                 perCullingCamera->m_cullingMeshletsDescriptorSet->update(descriptorSetGenerator.getDescriptorSetCreateInfo());

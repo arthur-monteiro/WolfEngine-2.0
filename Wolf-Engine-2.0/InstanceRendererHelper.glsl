@@ -40,7 +40,7 @@ struct MeshletInstanceData
     uint indexCount;
     uint meshletIdx;
     uint groupMeshletIdx;
-    uint pad2;
+    uint clusterIdx;
 };
 layout(std430, binding = 1, set = @DESCRIPTOR_SLOT) restrict buffer MeshletInstancesBufferLayout
 {
