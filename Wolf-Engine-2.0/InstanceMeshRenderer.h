@@ -88,10 +88,11 @@ namespace Wolf
             MeshToRender(const ResourceNonOwner<const PipelineSet>& pipeline) : m_pipelineSet(pipeline) {}
         };
 
-        [[nodiscard]] uint32_t registerMesh(const MeshToRender& mesh, std::vector<uint32_t>* outFirstMeshletIndices = nullptr);
+        [[nodiscard]] uint32_t registerMesh(const MeshToRender& mesh, std::vector<uint32_t>* outFirstMeshletIndices = nullptr, uint32_t* outFirstGlobalClusterIdx = nullptr);
         void registerLODData(uint32_t meshIdx, uint32_t lodIdx, const MeshToRender::LOD& lod);
         void unregisterLODData(uint32_t meshIdx, uint32_t lodIdx) const;
         void registerMeshletData(uint32_t meshIdx, uint32_t globalMeshletIdx, const ResourceNonOwner<MeshInterface>& mesh);
+        void registerCluster(uint32_t clusterIdx, const MeshToRender::Cluster& cluster, uint32_t* outFirstMeshletIdx = nullptr);
         [[nodiscard]] uint32_t addInstance(uint32_t meshIdx, const glm::mat4& transform, uint32_t materialIdx, uint32_t customData, const ResourceNonOwner<const PipelineSet>& pipelineSet,
             const std::array<std::vector<DescriptorSetBindInfo>, PipelineSet::MAX_PIPELINE_COUNT>& perPipelineDescriptorSets);
         void removeInstance(uint32_t instanceIdx);
@@ -126,6 +127,13 @@ namespace Wolf
         void swapFeedbacks(std::vector<Feedback>& outFeedbacks);
         uint32_t getLastUsedFrameIdx(uint32_t meshIdx, uint32_t lodIdx) const;
 
+        struct ClusterFeedback
+        {
+            uint32_t m_meshIdx;
+            uint32_t m_clusterIdx;
+        };
+        void swapClusterFeedbacks(std::vector<ClusterFeedback>& outFeedbacks);
+
         uint32_t getUniqueTriangleRegisteredCount() const { return m_uniqueTriangleRegisteredCount; }
         uint32_t getTotalTriangleRegisteredCount() const { return m_totalTriangleRegisteredCount; }
         uint32_t getCurrentMeshletCount() const { return m_currentMeshletCount; }
@@ -136,11 +144,14 @@ namespace Wolf
     private:
         static constexpr uint32_t MAX_INSTANCE_COUNT = 32'768;
         static constexpr uint32_t MAX_MESH_COUNT = 4096;
-        static constexpr uint32_t MAX_MESHLET_COUNT = MAX_MESH_COUNT * 128;
+        static constexpr uint32_t MAX_MESHLET_COUNT = MAX_MESH_COUNT * 256;
         static constexpr uint32_t MAX_CLUSTER_COUNT = MAX_MESH_COUNT * 32;
-        static constexpr uint32_t MAX_MESHLET_GROUP_COUNT = MAX_MESH_COUNT * 32;
+        static constexpr uint32_t MAX_MESHLET_GROUP_COUNT = MAX_MESH_COUNT * 64;
         static constexpr uint32_t MAX_BATCH_COUNT = 32;
         static constexpr uint32_t MAX_FEEDBACK_COUNT = 32;
+        static constexpr uint32_t MAX_CLUSTER_FEEDBACK_COUNT = 32;
+        static constexpr uint32_t MAX_MESHLET_TO_CULL = MAX_MESH_COUNT * 4096;
+        static constexpr uint32_t MAX_MESHLET_DRAWN = MAX_MESH_COUNT * 512;
 
         static uint64_t computeHash(const ResourceNonOwner<MeshInterface>& meshInterface);
         struct MeshCacheData;
@@ -148,6 +159,7 @@ namespace Wolf
             const std::array<std::vector<DescriptorSetBindInfo>, PipelineSet::MAX_PIPELINE_COUNT>& perPipelineDescriptorSets);
         void readFeedbackBuffer();
         void readLastFrameIndicesBuffer();
+        void readClusterFeedbackBuffer();
 
         ShaderList* m_shaderList;
         ResourceNonOwner<GPUDataTransfersManagerInterface> m_gpuDataTransfersManager;
@@ -234,6 +246,8 @@ namespace Wolf
             uint32_t m_meshletGroupBaseIndex;
             uint32_t m_meshletGroupCount;
         };
+
+        void computeClusterInfo(const MeshToRender::Cluster& inputCluster, ClusterInfo& outputCluster, NullableResourceNonOwner<Buffer>& outValidVertexBuffer, NullableResourceNonOwner<Buffer>& outValidIndexBuffer, uint64_t& outBufferSetHash);
 
         ResourceUniqueOwner<Buffer> m_meshesInfoBuffer;
         uint32_t m_currentMeshCount = 0;
@@ -332,6 +346,11 @@ namespace Wolf
         std::vector<Feedback> m_lastFrameFeedbacks;
         std::mutex m_lastFrameFeedbacksMutex;
 
+        ResourceUniqueOwner<Buffer> m_clusterFeedbackBuffer;
+        ResourceUniqueOwner<ReadableBuffer> m_clusterFeedbackReadableBuffer;
+        std::vector<ClusterFeedback> m_lastFrameClusterFeedbacks;
+        std::mutex m_lastFrameClusterFeedbacksMutex;
+
         struct LastFrameIndexUsageMeshInfo
         {
             uint32_t m_frameIdx[MAX_LOD_COUNT];
@@ -367,6 +386,7 @@ namespace Wolf
         std::vector<MeshInfoLODs> m_meshesLODToAdd;
         std::vector<MeshInfoMeshlets> m_meshesMeshletsToAdd;
         std::vector<ClusterInfo> m_clustersToAdd;
+        std::vector<std::pair<uint32_t, ClusterInfo>> m_clustersToModify;
         std::vector<MeshletInfo> m_meshletsToAdd;
         std::vector<MeshletGroupInfo> m_meshletsGroupsToAdd;
         std::vector<CullingInstanceInfo> m_instancesToAdd;

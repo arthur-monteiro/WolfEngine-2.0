@@ -377,15 +377,18 @@ void main()
     for (uint clusterIdx = 0; clusterIdx < meshInfo.clusterCount; clusterIdx++)
     {
         ClusterInfo clusterInfo = clustersInfo[meshInfo.clusterBaseIndex + clusterIdx];
-        uint outCommandIdx = atomicAdd(visibleMeshletCount, clusterInfo.meshletCount);
-        uint groupCountX = (outCommandIdx + clusterInfo.meshletCount) / 64 + 1;
-        atomicMax(outDrawCommandsBuffer.outDrawCommands.groupCountX, groupCountX);
-
-        for (uint meshletInternalIdx = 0; meshletInternalIdx < clusterInfo.meshletCount; meshletInternalIdx++)
+        if (clusterInfo.meshletCount > 0)
         {
-            outInstancesDataBuffer.outInstancesMeshlets[outCommandIdx + meshletInternalIdx].instanceIdx = instanceIdx;
-            outInstancesDataBuffer.outInstancesMeshlets[outCommandIdx + meshletInternalIdx].meshletIdx = clusterInfo.meshletBaseIndex + meshletInternalIdx;
-            outInstancesDataBuffer.outInstancesMeshlets[outCommandIdx + meshletInternalIdx].meshIdx = cullingInstanceInfo.meshIdx;
+            uint outCommandIdx = atomicAdd(visibleMeshletCount, clusterInfo.meshletCount);
+            uint groupCountX = (outCommandIdx + clusterInfo.meshletCount) / 64 + 1;
+            atomicMax(outDrawCommandsBuffer.outDrawCommands.groupCountX, groupCountX);
+
+            for (uint meshletInternalIdx = 0; meshletInternalIdx < clusterInfo.meshletCount; meshletInternalIdx++)
+            {
+                outInstancesDataBuffer.outInstancesMeshlets[outCommandIdx + meshletInternalIdx].instanceIdx = instanceIdx;
+                outInstancesDataBuffer.outInstancesMeshlets[outCommandIdx + meshletInternalIdx].meshletIdx = clusterInfo.meshletBaseIndex + meshletInternalIdx;
+                outInstancesDataBuffer.outInstancesMeshlets[outCommandIdx + meshletInternalIdx].meshIdx = cullingInstanceInfo.meshIdx;
+            }
         }
     }
 

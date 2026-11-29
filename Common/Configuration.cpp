@@ -51,6 +51,8 @@ Wolf::Configuration::Configuration(const std::string& filePath, AAssetManager* a
 				m_useVirtualTexture = std::stoi(line);
 			if (token == "useMeshStreaming")
 				m_useMeshStreaming = std::stoi(line);
+			if (token == "useClusterStreaming")
+				m_useClusterStreaming = std::stoi(line);
 			if (token == "useMeshlets")
 				m_useMeshlets = std::stoi(line);
 			if (token == "forcedTimerMsPerFrame")
@@ -72,6 +74,11 @@ Wolf::Configuration::Configuration(const std::string& filePath, AAssetManager* a
 #endif
 
 		}
+	}
+
+	if (m_useClusterStreaming && (!m_useMeshStreaming || !m_useMeshlets))
+	{
+		Debug::sendCriticalError("Cluster streaming can be enabled only if mesh streaming and meshlet are enabled");
 	}
 
 	configFile.close();

@@ -1,5 +1,5 @@
-const MeshoptEncoder = require('./meshopt_encoder.js');
-const MeshoptDecoder = require('./meshopt_decoder.js');
-const MeshoptSimplifier = require('./meshopt_simplifier.js');
-
-module.exports = {MeshoptEncoder, MeshoptDecoder, MeshoptSimplifier};
+export * from './meshopt_encoder.js';
+export * from './meshopt_decoder.mjs';
+export * from './meshopt_simplifier.js';
+export * from './meshopt_clusterizer.js';
+export * from './meshopt_tangents.js';

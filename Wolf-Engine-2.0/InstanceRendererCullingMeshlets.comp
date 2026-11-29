@@ -138,6 +138,11 @@ layout(std430, binding =
     ClusterInfo clustersInfo[];
 };
 
+bool isClusterLoaded(MeshInfo meshInfo, uint clusterIdx)
+{
+    return clustersInfo[meshInfo.clusterBaseIndex + clusterIdx].meshletCount > 0;
+}
+
 uint getClusterMeshletIndex(MeshInfo meshInfo, uint packedGroupId, uint localMeshletIdx)
 {
     uint clusterIdx = packedGroupId >> 16;
@@ -151,29 +156,48 @@ uint getMeshletGroupIndex(MeshInfo meshInfo, uint packedGroupId)
         return -1;
 
     uint clusterIdx = packedGroupId >> 16;
+    if (!isClusterLoaded(meshInfo, clusterIdx))
+    {
+        return -1;
+    }
+
     uint groupIdxInCluster = packedGroupId & 0xffff;
     ClusterInfo clusterInfo = clustersInfo[meshInfo.clusterBaseIndex + clusterIdx];
     return clusterInfo.meshletGroupBaseIndex + groupIdxInCluster;
 }
 
 #ifdef MESH_STREAMING
-const uint MAX_FEEDBACK_COUNT = 32;
-struct Feedback
+const uint MAX_MESHLET_FEEDBACK_COUNT = 32;
+struct MeshletFeedback
 {
     uint meshIdx;
     uint groupId;
 };
-layout(std430, binding = 10) restrict buffer OutStreamingFeedbacksLayout
+layout(std430, binding = 10) restrict buffer OutMeshletStreamingFeedbacksLayout
 {
    	uint outFeedbackCount;
-   	Feedback outFeedbacks[MAX_FEEDBACK_COUNT];
-} outStreamingFeedbacksBuffer;
+   	MeshletFeedback outFeedbacks[MAX_MESHLET_FEEDBACK_COUNT];
+} outMeshletStreamingFeedbacksBuffer;
 
 const uint LOADED_MESH_USAGE_BITMASK_COUNT = 1024; // 1024 * 32 = 32768 max meshlets loaded
 layout(std430, binding = 11) restrict buffer OutUsedLoadedMeshletsLayout
 {
    	uint isMeshletUsedBitMasks[LOADED_MESH_USAGE_BITMASK_COUNT];
 } outUsedLoadedMeshletsBuffer;
+#endif
+
+#ifdef CLUSTER_STREAMING
+const uint MAX_CLUSTER_FEEDBACK_COUNT = 32;
+struct ClusterFeedback
+{
+    uint meshIdx;
+    uint clusterIdx;
+};
+layout(std430, binding = 13) restrict buffer OutClusterStreamingFeedbacksLayout
+{
+   	uint outFeedbackCount;
+   	ClusterFeedback outFeedbacks[MAX_CLUSTER_FEEDBACK_COUNT];
+} outClusterStreamingFeedbacksBuffer;
 #endif
 
 layout(push_constant) uniform PushConstants
@@ -290,7 +314,7 @@ bool isMeshletConeCulled(vec4 worldSphere, vec3 worldConeAxis, float coneCutoff,
     return dot(normalize(worldSphere.xyz - cameraPos), worldConeAxis) >= coneCutoff + worldSphere.w / length(worldSphere.xyz - cameraPos);
 }
 
-const float TARGET_MAX_PIXEL_ERROR = 1.0;
+const float TARGET_MAX_PIXEL_ERROR = 3.0;
 
 layout (local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 void main()
@@ -314,22 +338,32 @@ void main()
 
     float projectionFactor = computeProjectionFactor();
 
+    vec4 groupBoundingSphere;
+
     // Finding a group idx for the meshlet: it's either a child or a parent (or both)
     uint validGroupIdx = groupIdxAsParent;
     if (validGroupIdx == -1)
     {
         validGroupIdx = groupIdxAsChild;
     }
-    MeshletGroupInfo meshletGroupInfo = meshletGroupsInfo[validGroupIdx];
+    if (validGroupIdx != -1)
+    {
+        MeshletGroupInfo meshletGroupInfo = meshletGroupsInfo[validGroupIdx];
+        groupBoundingSphere = meshletGroupInfo.boundingSphere;
+    }
+    else // it's a specific case here where meshlet is not part of a group as child and group as parent is in a non-loaded cluster
+    {
+        groupBoundingSphere = meshInfo.boundingSphere;
+    }
 
-    vec3 worldCenter = (cullingInstanceInfo.transform * vec4(meshletGroupInfo.boundingSphere.xyz, 1.0)).xyz;
-    float worldRadius = meshletGroupInfo.boundingSphere.w * maxScale;
-    float dist = max(length(worldCenter - getCameraPos()) - worldRadius, 0.0001);
+    vec3 worldCenter = (cullingInstanceInfo.transform * vec4(groupBoundingSphere.xyz, 1.0)).xyz;
+    float worldRadius = groupBoundingSphere.w * maxScale;
+    float dist = max(length(worldCenter - getCameraPos()), 0.0001);
     float currentError = (TARGET_MAX_PIXEL_ERROR * dist) / projectionFactor;
 
     vec3 parentWorldCenter = (cullingInstanceInfo.transform * vec4(meshletInfo.parentGroupBoundingSphere.xyz, 1.0)).xyz;
     float parentWorldRadius = meshletInfo.parentGroupBoundingSphere.w * maxScale;
-    float parentDist = max(length(parentWorldCenter - getCameraPos()) - parentWorldRadius, 0.0001);
+    float parentDist = max(length(parentWorldCenter - getCameraPos()), 0.0001);
     float parentCurrentError = (TARGET_MAX_PIXEL_ERROR * parentDist) / projectionFactor;
 
     vec4 boundingSphereCenter = cullingInstanceInfo.transform * vec4(meshletInfo.boundingSphere.xyz, 1.0);
@@ -350,8 +384,11 @@ void main()
     if (!isVisible)
         return;
 
-    bool isQualityEnough = meshletInfo.lodError <= currentError;
-    bool isParentQualityNotEnough = meshletInfo.parentLodError > parentCurrentError;
+    float worldLodError = meshletInfo.lodError * maxScale;
+    float worldParentLodError = meshletInfo.parentLodError * maxScale;
+
+    bool isQualityEnough = worldLodError <= currentError;
+    bool isParentQualityNotEnough = worldParentLodError > parentCurrentError;
 
     if (pc.debugDrawMeshletHierarchyLevel != -1 && groupIdxAsChild != -1)
     {
@@ -417,14 +454,14 @@ void main()
             }
             else
             {
-    #ifdef MESH_STREAMING
-                uint feedbackCount = atomicAdd(outStreamingFeedbacksBuffer.outFeedbackCount, 1);
-                if (feedbackCount < MAX_FEEDBACK_COUNT)
+#ifdef MESH_STREAMING
+                uint feedbackCount = atomicAdd(outMeshletStreamingFeedbacksBuffer.outFeedbackCount, 1);
+                if (feedbackCount < MAX_MESHLET_FEEDBACK_COUNT)
                 {
-                    outStreamingFeedbacksBuffer.outFeedbacks[feedbackCount].meshIdx = cullingInstanceInfo.meshIdx;
-                    outStreamingFeedbacksBuffer.outFeedbacks[feedbackCount].groupId = meshletInfo.groupIdAsChild;
+                    outMeshletStreamingFeedbacksBuffer.outFeedbacks[feedbackCount].meshIdx = cullingInstanceInfo.meshIdx;
+                    outMeshletStreamingFeedbacksBuffer.outFeedbacks[feedbackCount].groupId = meshletInfo.groupIdAsChild;
                 }
-    #endif
+#endif
                 return;
             }
         }
@@ -433,28 +470,30 @@ void main()
     {
         return;
     }
-    else if (!isQualityEnough && meshletInfo.vertexOffset != -1 && groupIdxAsParent != -1)
+    else if (!isQualityEnough && meshletInfo.vertexOffset != -1)
     {
-        // Check if children are loaded
-        MeshletGroupInfo meshletGroupAsParentInfo = meshletGroupsInfo[groupIdxAsParent];
-
-        bool hasNotLoadedChild = false;
-        for (uint i = 0; i < 4; ++i)
+        bool childrenLoaded = (groupIdxAsParent != -1); // groupIdxAsParent = -1 means the cluster is not loaded or there's no more to load
+        if (childrenLoaded)
         {
-            uint childMeshlet = meshletGroupAsParentInfo.childrenMeshletIndices[i];
-            if (childMeshlet == -1)
-                break;
+            MeshletGroupInfo meshletGroupAsParentInfo = meshletGroupsInfo[groupIdxAsParent];
 
-            MeshletInfo childMeshletInfo = meshletsInfo[getClusterMeshletIndex(meshInfo, meshletInfo.groupIdAsParent, childMeshlet)];
-
-            if (childMeshletInfo.vertexOffset == -1)
+            for (uint i = 0; i < 4; ++i)
             {
-                hasNotLoadedChild = true;
-                break;
+                uint childMeshlet = meshletGroupAsParentInfo.childrenMeshletIndices[i];
+                if (childMeshlet == -1)
+                    break;
+
+                MeshletInfo childMeshletInfo = meshletsInfo[getClusterMeshletIndex(meshInfo, meshletInfo.groupIdAsParent, childMeshlet)];
+
+                if (childMeshletInfo.vertexOffset == -1)
+                {
+                    childrenLoaded = false;
+                    break;
+                }
             }
         }
 
-        if (hasNotLoadedChild)
+        if (childrenLoaded == false)
         {
             if (groupIdxAsChild != -1)
             {
@@ -485,6 +524,40 @@ void main()
             }
         }
     }
+    else if (groupIdxAsParent == -1 && groupIdxAsChild == -1) // meshlet is not in a group and group as parent is in a non-loaded cluster
+    {
+        shouldRender = true;
+    }
+
+#ifdef CLUSTER_STREAMING
+    if (shouldRender && meshletInfo.groupIdAsParent != -1)
+    {
+        uint clusterIdx = meshletInfo.groupIdAsParent >> 16;
+        if (!isClusterLoaded(meshInfo, clusterIdx))
+        {
+            uint feedbackCount = atomicAdd(outClusterStreamingFeedbacksBuffer.outFeedbackCount, 1);
+            if (feedbackCount < MAX_CLUSTER_FEEDBACK_COUNT)
+            {
+                outClusterStreamingFeedbacksBuffer.outFeedbacks[feedbackCount].meshIdx = cullingInstanceInfo.meshIdx;
+                outClusterStreamingFeedbacksBuffer.outFeedbacks[feedbackCount].clusterIdx = clusterIdx;
+            }
+        }
+    }
+    // meshlet is not loaded, quality is not good enough and next cluster isn't loaded: we are the best meshlet available, let's load it (once loaded we might require the next cluster)
+    else if (meshletInfo.vertexOffset == -1 && !isQualityEnough && meshletInfo.groupIdAsParent != -1)
+    {
+        uint clusterIdx = meshletInfo.groupIdAsParent >> 16;
+        if (!isClusterLoaded(meshInfo, clusterIdx))
+        {
+             uint feedbackCount = atomicAdd(outMeshletStreamingFeedbacksBuffer.outFeedbackCount, 1);
+            if (feedbackCount < MAX_MESHLET_FEEDBACK_COUNT)
+            {
+                outMeshletStreamingFeedbacksBuffer.outFeedbacks[feedbackCount].meshIdx = cullingInstanceInfo.meshIdx;
+                outMeshletStreamingFeedbacksBuffer.outFeedbacks[feedbackCount].groupId = meshletInfo.groupIdAsChild;
+            }
+        }
+    }
+#endif
 
     if (shouldRender && pc.debugDrawMeshletHierarchyLevel != -1)
     {
