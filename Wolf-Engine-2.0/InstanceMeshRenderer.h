@@ -134,6 +134,8 @@ namespace Wolf
         };
         void swapClusterFeedbacks(std::vector<ClusterFeedback>& outFeedbacks);
 
+        float getMaxDrawnDeviationInPixel() const { return m_maxDrawnDeviationInPixel; }
+        float getMaxAllowedDeviationInPixel() const { return m_maxAllowedDeviationInPixel; }
         uint32_t getUniqueTriangleRegisteredCount() const { return m_uniqueTriangleRegisteredCount; }
         uint32_t getTotalTriangleRegisteredCount() const { return m_totalTriangleRegisteredCount; }
         uint32_t getCurrentMeshletCount() const { return m_currentMeshletCount; }
@@ -144,22 +146,24 @@ namespace Wolf
     private:
         static constexpr uint32_t MAX_INSTANCE_COUNT = 32'768;
         static constexpr uint32_t MAX_MESH_COUNT = 4096;
-        static constexpr uint32_t MAX_MESHLET_COUNT = MAX_MESH_COUNT * 256;
+        static constexpr uint32_t MAX_MESHLET_COUNT = MAX_MESH_COUNT * 1280;
         static constexpr uint32_t MAX_CLUSTER_COUNT = MAX_MESH_COUNT * 32;
-        static constexpr uint32_t MAX_MESHLET_GROUP_COUNT = MAX_MESH_COUNT * 64;
+        static constexpr uint32_t MAX_MESHLET_GROUP_COUNT = MAX_MESH_COUNT * 512;
         static constexpr uint32_t MAX_BATCH_COUNT = 32;
         static constexpr uint32_t MAX_FEEDBACK_COUNT = 32;
         static constexpr uint32_t MAX_CLUSTER_FEEDBACK_COUNT = 32;
         static constexpr uint32_t MAX_MESHLET_TO_CULL = MAX_MESH_COUNT * 4096;
-        static constexpr uint32_t MAX_MESHLET_DRAWN = MAX_MESH_COUNT * 512;
+        static constexpr uint32_t MAX_MESHLET_DRAWN = MAX_MESH_COUNT * 256;
 
         static uint64_t computeHash(const ResourceNonOwner<MeshInterface>& meshInterface);
         struct MeshCacheData;
         uint32_t createMissingBatchesAndComputeBatchMask(const ResourceNonOwner<const PipelineSet>& pipelineSet, const MeshCacheData& meshCacheData,
             const std::array<std::vector<DescriptorSetBindInfo>, PipelineSet::MAX_PIPELINE_COUNT>& perPipelineDescriptorSets);
+        void clearBuffer(ResourceUniqueOwner<Buffer>& buffer);
         void readFeedbackBuffer();
         void readLastFrameIndicesBuffer();
         void readClusterFeedbackBuffer();
+        void readMaxDeviationInPixelBuffer();
 
         ShaderList* m_shaderList;
         ResourceNonOwner<GPUDataTransfersManagerInterface> m_gpuDataTransfersManager;
@@ -293,9 +297,9 @@ namespace Wolf
             uint32_t m_indexOffset;
 
             uint32_t m_indexCount;
-            uint32_t m_meshletIdx;
+            float m_deviationInPixel;
             uint32_t m_groupMeshletIdx;
-            uint32_t pad2;
+            uint32_t m_clusterIdx;
         };
 
         ResourceUniqueOwner<DescriptorSetLayout> m_drawsDataDescriptorSetLayout;
@@ -351,6 +355,9 @@ namespace Wolf
         std::vector<ClusterFeedback> m_lastFrameClusterFeedbacks;
         std::mutex m_lastFrameClusterFeedbacksMutex;
 
+        float m_maxDrawnDeviationInPixel;
+        float m_maxAllowedDeviationInPixel = 100.0f;
+
         struct LastFrameIndexUsageMeshInfo
         {
             uint32_t m_frameIdx[MAX_LOD_COUNT];
@@ -361,6 +368,9 @@ namespace Wolf
 
         ResourceUniqueOwner<Buffer> m_usedLoadedMeshletsBuffer;
         ResourceUniqueOwner<ReadableBuffer> m_usedLoadedMeshletsReadableBuffer;
+
+        ResourceUniqueOwner<Buffer> m_maxDeviationBuffer;
+        ResourceUniqueOwner<ReadableBuffer> m_maxDeviationReadableBuffer;
 
         struct ReadbackDebugData
         {
@@ -455,9 +465,14 @@ namespace Wolf
         };
         DynamicResourceUniqueOwnerArray<PerBatchData, 16> m_batchesData;
 
-        struct PushConstants
+        struct PushConstantsInstanceCulling
         {
             uint32_t m_cameraBatchMask;
+        };
+        struct PushConstantsMeshletCulling
+        {
+            uint32_t m_cameraBatchMask;
+            float m_maxDeviationInPixel;
             uint32_t m_debugDrawMeshletHierarchyLevel;
             uint32_t m_debugMeshletDrawGroupIdx;
             uint32_t m_debugMeshletUseParentGroup;

@@ -24,7 +24,7 @@ struct OutMeshletData
     uint indexOffset;
 
     uint indexCount;
-    uint meshletIdx;
+    float deviationInPixel;
     uint groupMeshletIdx;
     uint clusterIdx;
 };
@@ -37,7 +37,7 @@ struct MeshletInstanceData
 {
     uint instanceIdx;
     uint meshletIdx;
-    uint meshIdx;
+    uint pad0;
     uint pad1;
 };
 layout(std430, binding = 2) restrict buffer MeshletInstancesBufferLayout
@@ -129,7 +129,7 @@ struct ClusterInfo
 };
 layout(std430, binding =
 #if defined(MESH_STREAMING)
-    12
+    13
 #else
     10
 #endif
@@ -184,6 +184,11 @@ layout(std430, binding = 11) restrict buffer OutUsedLoadedMeshletsLayout
 {
    	uint isMeshletUsedBitMasks[LOADED_MESH_USAGE_BITMASK_COUNT];
 } outUsedLoadedMeshletsBuffer;
+
+layout(std430, binding = 12) restrict buffer OutMaxDeviationInPixelBufferLayout
+{
+   	uint outMaxDeviationInPixel;
+} outMaxDeviationInPixelBuffer;
 #endif
 
 #ifdef CLUSTER_STREAMING
@@ -193,7 +198,7 @@ struct ClusterFeedback
     uint meshIdx;
     uint clusterIdx;
 };
-layout(std430, binding = 13) restrict buffer OutClusterStreamingFeedbacksLayout
+layout(std430, binding = 14) restrict buffer OutClusterStreamingFeedbacksLayout
 {
    	uint outFeedbackCount;
    	ClusterFeedback outFeedbacks[MAX_CLUSTER_FEEDBACK_COUNT];
@@ -203,6 +208,7 @@ layout(std430, binding = 13) restrict buffer OutClusterStreamingFeedbacksLayout
 layout(push_constant) uniform PushConstants
 {
 	uint cameraBatchMask;
+	float maxDeviationInPixel;
 	uint debugDrawMeshletHierarchyLevel;
 	uint debugMeshletDrawGroupIdx;
 	uint debugUseParentGroup;
@@ -314,7 +320,7 @@ bool isMeshletConeCulled(vec4 worldSphere, vec3 worldConeAxis, float coneCutoff,
     return dot(normalize(worldSphere.xyz - cameraPos), worldConeAxis) >= coneCutoff + worldSphere.w / length(worldSphere.xyz - cameraPos);
 }
 
-const float TARGET_MAX_PIXEL_ERROR = 3.0;
+const float TARGET_MAX_PIXEL_ERROR = 1.5;
 
 layout (local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 void main()
@@ -327,7 +333,7 @@ void main()
     MeshletInfo meshletInfo = meshletsInfo[meshletInstancesDataBuffer.meshletInstancesData[invocationIdx].meshletIdx];
     uint instanceIdx = meshletInstancesDataBuffer.meshletInstancesData[invocationIdx].instanceIdx;
     CullingInstanceInfo cullingInstanceInfo = cullingInstancesInfo[instanceIdx];
-    MeshInfo meshInfo = meshesInfo[meshletInstancesDataBuffer.meshletInstancesData[invocationIdx].meshIdx];
+    MeshInfo meshInfo = meshesInfo[cullingInstanceInfo.meshIdx];
     uint groupIdxAsParent = getMeshletGroupIndex(meshInfo, meshletInfo.groupIdAsParent);
     uint groupIdxAsChild = getMeshletGroupIndex(meshInfo, meshletInfo.groupIdAsChild);
 
@@ -418,8 +424,12 @@ void main()
         }
     }
 
+    float deviationInMeter = worldLodError;
+    float deviationInPixel = (deviationInMeter * projectionFactor) / dist;
+    bool canRequestMeshletData = deviationInPixel > pc.maxDeviationInPixel;
 
-    if (isQualityEnough && isParentQualityNotEnough)
+    bool hasRequiredQuality = isQualityEnough && isParentQualityNotEnough;
+    if (hasRequiredQuality)
     {
         if (groupIdxAsChild == -1)
         {
@@ -454,14 +464,6 @@ void main()
             }
             else
             {
-#ifdef MESH_STREAMING
-                uint feedbackCount = atomicAdd(outMeshletStreamingFeedbacksBuffer.outFeedbackCount, 1);
-                if (feedbackCount < MAX_MESHLET_FEEDBACK_COUNT)
-                {
-                    outMeshletStreamingFeedbacksBuffer.outFeedbacks[feedbackCount].meshIdx = cullingInstanceInfo.meshIdx;
-                    outMeshletStreamingFeedbacksBuffer.outFeedbacks[feedbackCount].groupId = meshletInfo.groupIdAsChild;
-                }
-#endif
                 return;
             }
         }
@@ -516,7 +518,9 @@ void main()
                 }
 
                 if (!hasNotLoadedSibling)
+                {
                     shouldRender = true;
+                }
             }
             else
             {
@@ -543,20 +547,6 @@ void main()
             }
         }
     }
-    // meshlet is not loaded, quality is not good enough and next cluster isn't loaded: we are the best meshlet available, let's load it (once loaded we might require the next cluster)
-    else if (meshletInfo.vertexOffset == -1 && !isQualityEnough && meshletInfo.groupIdAsParent != -1)
-    {
-        uint clusterIdx = meshletInfo.groupIdAsParent >> 16;
-        if (!isClusterLoaded(meshInfo, clusterIdx))
-        {
-             uint feedbackCount = atomicAdd(outMeshletStreamingFeedbacksBuffer.outFeedbackCount, 1);
-            if (feedbackCount < MAX_MESHLET_FEEDBACK_COUNT)
-            {
-                outMeshletStreamingFeedbacksBuffer.outFeedbacks[feedbackCount].meshIdx = cullingInstanceInfo.meshIdx;
-                outMeshletStreamingFeedbacksBuffer.outFeedbacks[feedbackCount].groupId = meshletInfo.groupIdAsChild;
-            }
-        }
-    }
 #endif
 
     if (shouldRender && pc.debugDrawMeshletHierarchyLevel != -1)
@@ -578,10 +568,34 @@ void main()
     if (pc.onlyDrawMeshletIdx != -1 && meshletInstancesDataBuffer.meshletInstancesData[invocationIdx].meshletIdx != pc.onlyDrawMeshletIdx)
         shouldRender = false;
 
+#ifdef MESH_STREAMING
+    if (shouldRender && meshletInfo.groupIdAsParent != -1 && !hasRequiredQuality)
+    {
+        uint clusterIdx = meshletInfo.groupIdAsParent >> 16;
+        if (isClusterLoaded(meshInfo, clusterIdx))
+        {
+            if (canRequestMeshletData)
+            {
+                uint feedbackCount = atomicAdd(outMeshletStreamingFeedbacksBuffer.outFeedbackCount, 1);
+                if (feedbackCount < MAX_MESHLET_FEEDBACK_COUNT)
+                {
+                    outMeshletStreamingFeedbacksBuffer.outFeedbacks[feedbackCount].meshIdx = cullingInstanceInfo.meshIdx;
+                    outMeshletStreamingFeedbacksBuffer.outFeedbacks[feedbackCount].groupId = meshletInfo.groupIdAsParent;
+                }
+            }
+        }
+    }
+#endif
+
     if (shouldRender)
     {
         atomicAdd(outDebugData.primitiveCount, meshletInfo.indexCount);
         atomicAdd(outDebugData.meshletPassingCullingCount, 1);
+
+        if (!hasRequiredQuality && deviationInPixel > 0.0)
+        {
+            atomicMax(outMaxDeviationInPixelBuffer.outMaxDeviationInPixel, floatBitsToUint(deviationInPixel));
+        }
 
         for (uint batchIdx = 0; batchIdx < MAX_BATCH_COUNT; batchIdx++)
         {
@@ -594,7 +608,7 @@ void main()
                 outMeshletDataBuffers[batchIdx].outMeshletData[targetCommandIdx].indexOffset = meshletInfo.indexOffset;
                 outMeshletDataBuffers[batchIdx].outMeshletData[targetCommandIdx].indexCount = meshletInfo.indexCount;
                 outMeshletDataBuffers[batchIdx].outMeshletData[targetCommandIdx].vertexCount = meshletInfo.vertexCount;
-                outMeshletDataBuffers[batchIdx].outMeshletData[targetCommandIdx].meshletIdx = meshletInstancesDataBuffer.meshletInstancesData[invocationIdx].meshletIdx;
+                outMeshletDataBuffers[batchIdx].outMeshletData[targetCommandIdx].deviationInPixel = deviationInPixel;
                 outMeshletDataBuffers[batchIdx].outMeshletData[targetCommandIdx].groupMeshletIdx = (pc.debugUseParentGroup == 1 ? groupIdxAsParent : groupIdxAsChild);
                 outMeshletDataBuffers[batchIdx].outMeshletData[targetCommandIdx].clusterIdx = meshletInfo.groupIdAsChild >> 16;
             }

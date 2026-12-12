@@ -67,7 +67,7 @@ struct OutMeshletInstanceData
 {
     uint instanceIdx;
     uint meshletIdx;
-    uint meshIdx;
+    uint pad0;
     uint pad1;
 };
 layout(std430, binding = 2) restrict buffer OutInstancesBufferLayout
@@ -387,7 +387,6 @@ void main()
             {
                 outInstancesDataBuffer.outInstancesMeshlets[outCommandIdx + meshletInternalIdx].instanceIdx = instanceIdx;
                 outInstancesDataBuffer.outInstancesMeshlets[outCommandIdx + meshletInternalIdx].meshletIdx = clusterInfo.meshletBaseIndex + meshletInternalIdx;
-                outInstancesDataBuffer.outInstancesMeshlets[outCommandIdx + meshletInternalIdx].meshIdx = cullingInstanceInfo.meshIdx;
             }
         }
     }

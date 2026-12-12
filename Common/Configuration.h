@@ -31,6 +31,8 @@ namespace Wolf
 		[[nodiscard]] bool getUseClusterStreaming() const { return m_useClusterStreaming; }
 		[[nodiscard]] bool getUseMeshlets() const { return m_useMeshlets; }
 		[[nodiscard]] uint64_t getForcedTimerMsPerFrame() const { return m_forcedTimerMsPerFrame; }
+		[[nodiscard]] bool getUseTracyProfiler() const { return m_useTracyProfiler; }
+		[[nodiscard]] bool getUseTracyPlot() const { return m_useTracyPlot; }
 #ifdef __linux__
 		[[nodiscard]] bool getForceX11() const { return m_forceX11; }
 #endif
@@ -60,6 +62,8 @@ namespace Wolf
 		bool m_useMeshlets = false;
 		uint64_t m_forcedTimerMsPerFrame = 0;
 		ColorSpace m_colorSpace = ColorSpace::SDR;
+		bool m_useTracyProfiler = false;
+		bool m_useTracyPlot = false;
 
 #ifdef __linux__
 		bool m_forceX11 = false;

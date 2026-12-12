@@ -64,11 +64,12 @@ Wolf::InstanceMeshRenderer::InstanceMeshRenderer(ShaderList& shaderList, const R
         {
             m_cullMeshletsDescriptorSetLayoutGenerator.addStorageBuffer(ShaderStageFlagBits::COMPUTE, 10); // feedbacks buffer
             m_cullMeshletsDescriptorSetLayoutGenerator.addStorageBuffer(ShaderStageFlagBits::COMPUTE, 11); // used loaded meshlets
+            m_cullMeshletsDescriptorSetLayoutGenerator.addStorageBuffer(ShaderStageFlagBits::COMPUTE, 12); // max deviation
         }
-        m_cullMeshletsDescriptorSetLayoutGenerator.addStorageBuffer(ShaderStageFlagBits::COMPUTE, g_configuration->getUseMeshStreaming() ? 12 : 10); // clustersInfo
+        m_cullMeshletsDescriptorSetLayoutGenerator.addStorageBuffer(ShaderStageFlagBits::COMPUTE, g_configuration->getUseMeshStreaming() ? 13 : 10); // clustersInfo
         if (g_configuration->getUseClusterStreaming())
         {
-            m_cullMeshletsDescriptorSetLayoutGenerator.addStorageBuffer(ShaderStageFlagBits::COMPUTE, 13); // cluster feedbacks buffer
+            m_cullMeshletsDescriptorSetLayoutGenerator.addStorageBuffer(ShaderStageFlagBits::COMPUTE, 14); // cluster feedbacks buffer
         }
         m_cullMeshletsDescriptorSetLayout.reset(DescriptorSetLayout::createDescriptorSetLayout(m_cullMeshletsDescriptorSetLayoutGenerator.getDescriptorLayouts()));
     }
@@ -115,7 +116,7 @@ Wolf::InstanceMeshRenderer::InstanceMeshRenderer(ShaderList& shaderList, const R
             GraphicCameraInterface::getDescriptorSetLayout().createConstNonOwnerResource() };
 
         std::vector<Wolf::PushConstantsRange> pushConstantsRanges(1);
-        pushConstantsRanges[0] = { .m_offset = 0, .m_size = sizeof(PushConstants) };
+        pushConstantsRanges[0] = { .m_offset = 0, .m_size = sizeof(PushConstantsInstanceCulling) };
 
         m_cullInstancesPipeline.reset(Pipeline::createComputePipeline(computeShaderInfo, descriptorSetLayouts, pushConstantsRanges));
 
@@ -160,7 +161,7 @@ Wolf::InstanceMeshRenderer::InstanceMeshRenderer(ShaderList& shaderList, const R
             GraphicCameraInterface::getDescriptorSetLayout().createConstNonOwnerResource() };
 
         std::vector<Wolf::PushConstantsRange> pushConstantsRanges(1);
-        pushConstantsRanges[0] = { .m_offset = 0, .m_size = sizeof(PushConstants) };
+        pushConstantsRanges[0] = { .m_offset = 0, .m_size = sizeof(PushConstantsMeshletCulling) };
 
         m_cullMeshletsPipeline.reset(Pipeline::createComputePipeline(computeShaderInfo, descriptorSetLayouts, pushConstantsRanges));
 
@@ -259,6 +260,10 @@ Wolf::InstanceMeshRenderer::InstanceMeshRenderer(ShaderList& shaderList, const R
                | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT));
             m_usedLoadedMeshletsBuffer->setName("Used loaded meshlets buffer (InstanceMeshRenderer::m_usedLoadedMeshletsBuffer)");
             m_usedLoadedMeshletsReadableBuffer.reset(new ReadableBuffer(m_usedLoadedMeshletsBuffer->getSize(), 0));
+
+            m_maxDeviationBuffer.reset(Buffer::createBuffer(sizeof(uint32_t), VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT));
+            m_maxDeviationBuffer->setName("Max deviation buffer (InstanceMeshRenderer::m_maxDeviationBuffer)");
+            m_maxDeviationReadableBuffer.reset(new ReadableBuffer(m_maxDeviationBuffer->getSize(), 0));
         }
         else
         {
@@ -412,25 +417,33 @@ void Wolf::InstanceMeshRenderer::moveToNextFrame()
     if (g_configuration->getUseMeshStreaming())
     {
         readFeedbackBuffer();
-        if (!g_configuration->getUseMeshlets())
+        if (g_configuration->getUseMeshlets())
+        {
+            readMaxDeviationInPixelBuffer();
+            if (g_configuration->getUseClusterStreaming())
+            {
+                readClusterFeedbackBuffer();
+            }
+        }
+        else
         {
             readLastFrameIndicesBuffer();
         }
-        if (g_configuration->getUseClusterStreaming())
-        {
-            readClusterFeedbackBuffer();
-        }
 
         m_gpuDataTransfersManager->requestGPUBufferReadbackRecord(m_feedbackBuffer.createNonOwnerResource(), 0, m_feedbackReadableBuffer.createNonOwnerResource(), m_feedbackBuffer->getSize());
-        if (!g_configuration->getUseMeshlets())
+        if (g_configuration->getUseMeshlets())
+        {
+            m_gpuDataTransfersManager->requestGPUBufferReadbackRecord(m_maxDeviationBuffer.createNonOwnerResource(), 0, m_maxDeviationReadableBuffer.createNonOwnerResource(), m_maxDeviationBuffer->getSize());
+            if (g_configuration->getUseClusterStreaming())
+            {
+                m_gpuDataTransfersManager->requestGPUBufferReadbackRecord(m_clusterFeedbackBuffer.createNonOwnerResource(), 0, m_clusterFeedbackReadableBuffer.createNonOwnerResource(),
+                    m_clusterFeedbackBuffer->getSize());
+            }
+        }
+        else
         {
             m_gpuDataTransfersManager->requestGPUBufferReadbackRecord(m_latestFrameIdxUsedPerLODBuffer.createNonOwnerResource(), 0, m_latestFrameIdxUsedPerLODReadableBuffer.createNonOwnerResource(),
                 m_latestFrameIdxUsedPerLODBuffer->getSize());
-        }
-        if (g_configuration->getUseClusterStreaming())
-        {
-            m_gpuDataTransfersManager->requestGPUBufferReadbackRecord(m_clusterFeedbackBuffer.createNonOwnerResource(), 0, m_clusterFeedbackReadableBuffer.createNonOwnerResource(),
-                m_clusterFeedbackBuffer->getSize());
         }
     }
 
@@ -486,59 +499,12 @@ void Wolf::InstanceMeshRenderer::record(const RecordContext& context)
 
     if (g_configuration->getUseMeshStreaming())
     {
-        {
-            Wolf::Buffer::BufferAccess accessBefore{};
-            accessBefore.accessFlags = Wolf::TRANSFER_READ;
-            accessBefore.stage = Wolf::PipelineStage::TRANSFER;
-
-            Wolf::Buffer::BufferAccess accessAfter{};
-            accessAfter.accessFlags = Wolf::TRANSFER_WRITE;
-            accessAfter.stage = Wolf::PipelineStage::TRANSFER;
-
-            m_feedbackBuffer->recordBarrier(&*m_commandBuffer, accessBefore, accessAfter, 0, m_feedbackBuffer->getSize());
-        }
-
-        m_commandBuffer->fillBuffer(*m_feedbackBuffer, 0, m_feedbackBuffer->getSize(), 0);
-
-        {
-            Wolf::Buffer::BufferAccess accessBefore{};
-            accessBefore.accessFlags = Wolf::TRANSFER_WRITE;
-            accessBefore.stage = Wolf::PipelineStage::TRANSFER;
-
-            Wolf::Buffer::BufferAccess accessAfter{};
-            accessAfter.accessFlags = Wolf::SHADER_READ | Wolf::SHADER_WRITE;
-            accessAfter.stage = Wolf::PipelineStage::COMPUTE_SHADER;
-
-            m_feedbackBuffer->recordBarrier(&*m_commandBuffer, accessBefore, accessAfter, 0, m_feedbackBuffer->getSize());
-        }
+        clearBuffer(m_feedbackBuffer);
+        clearBuffer(m_maxDeviationBuffer);
     }
     if (g_configuration->getUseClusterStreaming())
     {
-        {
-            Wolf::Buffer::BufferAccess accessBefore{};
-            accessBefore.accessFlags = Wolf::TRANSFER_READ;
-            accessBefore.stage = Wolf::PipelineStage::TRANSFER;
-
-            Wolf::Buffer::BufferAccess accessAfter{};
-            accessAfter.accessFlags = Wolf::TRANSFER_WRITE;
-            accessAfter.stage = Wolf::PipelineStage::TRANSFER;
-
-            m_clusterFeedbackBuffer->recordBarrier(&*m_commandBuffer, accessBefore, accessAfter, 0, m_clusterFeedbackBuffer->getSize());
-        }
-
-        m_commandBuffer->fillBuffer(*m_clusterFeedbackBuffer, 0, m_clusterFeedbackBuffer->getSize(), 0);
-
-        {
-            Wolf::Buffer::BufferAccess accessBefore{};
-            accessBefore.accessFlags = Wolf::TRANSFER_WRITE;
-            accessBefore.stage = Wolf::PipelineStage::TRANSFER;
-
-            Wolf::Buffer::BufferAccess accessAfter{};
-            accessAfter.accessFlags = Wolf::SHADER_READ | Wolf::SHADER_WRITE;
-            accessAfter.stage = Wolf::PipelineStage::COMPUTE_SHADER;
-
-            m_clusterFeedbackBuffer->recordBarrier(&*m_commandBuffer, accessBefore, accessAfter, 0, m_clusterFeedbackBuffer->getSize());
-        }
+        clearBuffer(m_clusterFeedbackBuffer);
     }
 
     if (!m_overrideCullingInstancesCount)
@@ -596,13 +562,9 @@ void Wolf::InstanceMeshRenderer::record(const RecordContext& context)
             m_commandBuffer->bindDescriptorSet(m_cullingCamerasData[activeCamera.m_cameraIdx]->m_cullingInstancesDescriptorSet.createConstNonOwnerResource(), 0, *m_cullInstancesPipeline);
             m_commandBuffer->bindDescriptorSet(context.m_cameraList->getCamera(activeCamera.m_cameraIdx)->getDescriptorSet(), 1, *m_cullInstancesPipeline);
 
-            PushConstants pcData{};
-            pcData.m_cameraBatchMask = activeCamera.m_batchesMask;
-            pcData.m_debugDrawMeshletHierarchyLevel = m_debugDrawMeshletHierarchyLevel;
-            pcData.m_debugMeshletDrawGroupIdx = m_debugMeshletDrawGroupIdx;
-            pcData.m_debugMeshletUseParentGroup = m_debugMeshletUseParentGroup ? 1 : 0;
-            pcData.m_onlyDrawMeshletIdx = m_onlyDrawMeshletIdx;
-            m_commandBuffer->pushConstants(m_cullInstancesPipeline.createConstNonOwnerResource(), ShaderStageFlagBits::COMPUTE, 0, sizeof(PushConstants), &pcData);
+            PushConstantsInstanceCulling pcInstanceCullingData{};
+            pcInstanceCullingData.m_cameraBatchMask = activeCamera.m_batchesMask;
+            m_commandBuffer->pushConstants(m_cullInstancesPipeline.createConstNonOwnerResource(), ShaderStageFlagBits::COMPUTE, 0, sizeof(PushConstantsInstanceCulling), &pcInstanceCullingData);
 
             constexpr Extent3D dispatchGroups = { 64, 1, 1 };
             const uint32_t groupSizeX = m_currentInstanceCount % dispatchGroups.width != 0 ? m_currentInstanceCount / dispatchGroups.width + 1 : m_currentInstanceCount / dispatchGroups.width;
@@ -629,17 +591,16 @@ void Wolf::InstanceMeshRenderer::record(const RecordContext& context)
                 m_commandBuffer->bindDescriptorSet(m_cullingCamerasData[activeCamera.m_cameraIdx]->m_cullingMeshletsDescriptorSet.createConstNonOwnerResource(), 0, *m_cullMeshletsPipeline);
                 m_commandBuffer->bindDescriptorSet(context.m_cameraList->getCamera(activeCamera.m_cameraIdx)->getDescriptorSet(), 1, *m_cullMeshletsPipeline);
 
-                pcData = {};
-                pcData.m_cameraBatchMask = activeCamera.m_batchesMask;
-                pcData.m_debugDrawMeshletHierarchyLevel = m_debugDrawMeshletHierarchyLevel;
-                pcData.m_debugMeshletDrawGroupIdx = m_debugMeshletDrawGroupIdx;
-                pcData.m_debugMeshletUseParentGroup = m_debugMeshletUseParentGroup ? 1 : 0;
-                pcData.m_onlyDrawMeshletIdx = m_onlyDrawMeshletIdx;
-                m_commandBuffer->pushConstants(m_cullMeshletsPipeline.createConstNonOwnerResource(), ShaderStageFlagBits::COMPUTE, 0, sizeof(PushConstants), &pcData);
+                PushConstantsMeshletCulling pcMeshletCullingData = {};
+                pcMeshletCullingData.m_cameraBatchMask = activeCamera.m_batchesMask;
+                pcMeshletCullingData.m_maxDeviationInPixel = m_maxAllowedDeviationInPixel;
+                pcMeshletCullingData.m_debugDrawMeshletHierarchyLevel = m_debugDrawMeshletHierarchyLevel;
+                pcMeshletCullingData.m_debugMeshletDrawGroupIdx = m_debugMeshletDrawGroupIdx;
+                pcMeshletCullingData.m_debugMeshletUseParentGroup = m_debugMeshletUseParentGroup ? 1 : 0;
+                pcMeshletCullingData.m_onlyDrawMeshletIdx = m_onlyDrawMeshletIdx;
+                m_commandBuffer->pushConstants(m_cullMeshletsPipeline.createConstNonOwnerResource(), ShaderStageFlagBits::COMPUTE, 0, sizeof(PushConstantsMeshletCulling), &pcMeshletCullingData);
 
                 m_commandBuffer->dispatchIndirect(*m_cullingCamerasData[activeCamera.m_cameraIdx]->m_cullMeshletsDispatchCommandBuffer, 0);
-                //uint32_t groupSizeX2 = MAX_MESHLET_COUNT % dispatchGroups.width != 0 ? MAX_MESHLET_COUNT / dispatchGroups.width + 1 : MAX_MESHLET_COUNT / dispatchGroups.width;
-                //m_commandBuffer->dispatch(groupSizeX2, 1, 1);
 
                 m_cullingCamerasData[activeCamera.m_cameraIdx]->m_culledMeshletsBuffers[2]->recordBarrier(&*m_commandBuffer, { PipelineStage::COMPUTE_SHADER, AccessFlagBits::SHADER_WRITE},
                     { PipelineStage::MESH_SHADER, AccessFlagBits::SHADER_READ}, 0, m_cullingCamerasData[activeCamera.m_cameraIdx]->m_culledMeshletsBuffers[2]->getSize());
@@ -1292,6 +1253,35 @@ uint32_t Wolf::InstanceMeshRenderer::createMissingBatchesAndComputeBatchMask(con
     return batchMask;
 }
 
+void Wolf::InstanceMeshRenderer::clearBuffer(ResourceUniqueOwner<Buffer> &buffer)
+{
+    {
+        Wolf::Buffer::BufferAccess accessBefore{};
+        accessBefore.accessFlags = Wolf::TRANSFER_READ;
+        accessBefore.stage = Wolf::PipelineStage::TRANSFER;
+
+        Wolf::Buffer::BufferAccess accessAfter{};
+        accessAfter.accessFlags = Wolf::TRANSFER_WRITE;
+        accessAfter.stage = Wolf::PipelineStage::TRANSFER;
+
+        buffer->recordBarrier(&*m_commandBuffer, accessBefore, accessAfter, 0, buffer->getSize());
+    }
+
+    m_commandBuffer->fillBuffer(*buffer, 0, buffer->getSize(), 0);
+
+    {
+        Wolf::Buffer::BufferAccess accessBefore{};
+        accessBefore.accessFlags = Wolf::TRANSFER_WRITE;
+        accessBefore.stage = Wolf::PipelineStage::TRANSFER;
+
+        Wolf::Buffer::BufferAccess accessAfter{};
+        accessAfter.accessFlags = Wolf::SHADER_READ | Wolf::SHADER_WRITE;
+        accessAfter.stage = Wolf::PipelineStage::COMPUTE_SHADER;
+
+        buffer->recordBarrier(&*m_commandBuffer, accessBefore, accessAfter, 0, buffer->getSize());
+    }
+}
+
 void Wolf::InstanceMeshRenderer::computeClusterInfo(const MeshToRender::Cluster& inputCluster, ClusterInfo& outputCluster, NullableResourceNonOwner<Buffer>& outValidVertexBuffer, NullableResourceNonOwner<Buffer>& outValidIndexBuffer, uint64_t& outBufferSetHash)
 {
     outputCluster.m_meshletBaseIndex = m_currentMeshletCount + static_cast<uint32_t>(m_meshletsToAdd.size());
@@ -1411,6 +1401,24 @@ void Wolf::InstanceMeshRenderer::readClusterFeedbackBuffer()
     m_clusterFeedbackReadableBuffer->getBuffer(bufferIdx).unmap();
 }
 
+void Wolf::InstanceMeshRenderer::readMaxDeviationInPixelBuffer()
+{
+    const uint32_t bufferIdx = g_runtimeContext->getCurrentCPUFrameNumber() % g_configuration->getMaxCachedFrames();
+
+    const uint32_t* feedbackData = static_cast<const uint32_t*>(m_maxDeviationReadableBuffer->getBuffer(bufferIdx).map());
+    m_maxDrawnDeviationInPixel = std::bit_cast<float>(*feedbackData);
+    m_maxDeviationReadableBuffer->getBuffer(bufferIdx).unmap();
+
+    if (m_maxDrawnDeviationInPixel - 2 > m_maxAllowedDeviationInPixel)
+    {
+        m_maxAllowedDeviationInPixel++;
+    }
+    else if (m_maxDrawnDeviationInPixel < m_maxAllowedDeviationInPixel)
+    {
+        m_maxAllowedDeviationInPixel--;
+    }
+}
+
 void Wolf::InstanceMeshRenderer::initPerCullingCamera(ResourceUniqueOwner<PerCullingCamera>& perCullingCamera, const ResourceNonOwner<Image>& hzbImage, uint32_t cameraIdx)
 {
     perCullingCamera.reset(new PerCullingCamera(hzbImage));
@@ -1443,7 +1451,7 @@ void Wolf::InstanceMeshRenderer::initResourcesForBatch(uint32_t batchIdx)
                 if (g_configuration->getUseMeshlets())
                 {
                     perCullingCamera->m_meshletsToCullBuffer.reset(Buffer::createBuffer(MAX_MESHLET_TO_CULL * sizeof(MeshletInstanceToCullDataLayout), VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT));
-                    perCullingCamera->m_meshletsToCullBuffer->setName("Instances for camera " + std::to_string(cameraIdx) + " (InstanceMeshRenderer::PerCullingCamera::m_instancesDataBuffer)");
+                    perCullingCamera->m_meshletsToCullBuffer->setName("Instances for camera " + std::to_string(cameraIdx) + " (InstanceMeshRenderer::PerCullingCamera::m_meshletsToCullBuffer)");
                     descriptorSetGenerator.setBuffer(2, *perCullingCamera->m_meshletsToCullBuffer);
                 }
                 else
@@ -1549,11 +1557,12 @@ void Wolf::InstanceMeshRenderer::initResourcesForBatch(uint32_t batchIdx)
                 {
                     descriptorSetGenerator.setBuffer(10, *m_feedbackBuffer);
                     descriptorSetGenerator.setBuffer(11, *m_usedLoadedMeshletsBuffer);
+                    descriptorSetGenerator.setBuffer(12, *m_maxDeviationBuffer);
                 }
-                descriptorSetGenerator.setBuffer(g_configuration->getUseMeshStreaming() ? 12 : 10, *m_clustersInfoBuffer);
+                descriptorSetGenerator.setBuffer(g_configuration->getUseMeshStreaming() ? 13 : 10, *m_clustersInfoBuffer);
                 if (g_configuration->getUseClusterStreaming())
                 {
-                    descriptorSetGenerator.setBuffer(13, *m_clusterFeedbackBuffer);
+                    descriptorSetGenerator.setBuffer(14, *m_clusterFeedbackBuffer);
                 }
 
                 perCullingCamera->m_cullingMeshletsDescriptorSet.reset(DescriptorSet::createDescriptorSet(*m_cullMeshletsDescriptorSetLayout));

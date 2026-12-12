@@ -38,7 +38,7 @@ struct MeshletInstanceData
     uint indexOffset;
 
     uint indexCount;
-    uint meshletIdx;
+    float deviationInPixel;
     uint groupMeshletIdx;
     uint clusterIdx;
 };

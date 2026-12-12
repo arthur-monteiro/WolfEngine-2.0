@@ -26,6 +26,8 @@ namespace Wolf
                 return VK_PIPELINE_STAGE_2_TRANSFER_BIT;
             case PipelineStage::DRAW_INDIRECT:
                 return VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT;
+            case PipelineStage::TOP_OF_PIPE:
+                return VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT;
             default:
                 Debug::sendCriticalError("Unhandled pipeline stage");
         }

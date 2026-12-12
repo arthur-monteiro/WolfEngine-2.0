@@ -55,6 +55,10 @@ Wolf::Configuration::Configuration(const std::string& filePath, AAssetManager* a
 				m_useClusterStreaming = std::stoi(line);
 			if (token == "useMeshlets")
 				m_useMeshlets = std::stoi(line);
+			if (token == "useTracyProfiler")
+				m_useTracyProfiler = std::stoi(line);
+			if (token == "useTracyPlot")
+				m_useTracyPlot = std::stoi(line);
 			if (token == "forcedTimerMsPerFrame")
 				m_forcedTimerMsPerFrame = std::stoul(line);
 			if (token == "colorSpace")

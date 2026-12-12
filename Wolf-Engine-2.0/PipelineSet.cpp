@@ -118,7 +118,8 @@ const Wolf::Pipeline* Wolf::PipelineSet::getOrCreatePipeline(uint32_t idx, Rende
 			{
 				if ((shaderCodeToAddForStage.stages & pipelineInfo.shaderInfos[i].stage) != 0)
 				{
-					addShaderInfo.shaderCodeToAdd = shaderCodeToAddForStage.shaderCodeToAdd;
+					addShaderInfo.shaderCodeToAdd.codeString += shaderCodeToAddForStage.shaderCodeToAdd.codeString;
+					addShaderInfo.shaderCodeToAdd.codeString += '\n';
 				}
 			}
 			if (!addShaderInfo.materialFetchProcedure.codeString.empty())
