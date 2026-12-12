@@ -1,6 +1,6 @@
 #include "InstanceMeshRenderer.h"
 
-#include <bit>
+#include <cstring>
 #include <fstream>
 #include <xxh64.hpp>
 
@@ -1407,7 +1407,7 @@ void Wolf::InstanceMeshRenderer::readMaxDeviationInPixelBuffer()
     const uint32_t bufferIdx = g_runtimeContext->getCurrentCPUFrameNumber() % g_configuration->getMaxCachedFrames();
 
     const uint32_t* feedbackData = static_cast<const uint32_t*>(m_maxDeviationReadableBuffer->getBuffer(bufferIdx).map());
-    m_maxDrawnDeviationInPixel = std::bit_cast<float>(*feedbackData);
+    memcpy(&m_maxDrawnDeviationInPixel, feedbackData, sizeof(m_maxDrawnDeviationInPixel));
     m_maxDeviationReadableBuffer->getBuffer(bufferIdx).unmap();
 
     if (m_maxDrawnDeviationInPixel - 2 > m_maxAllowedDeviationInPixel)
