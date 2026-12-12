@@ -1,5 +1,6 @@
 #include "InstanceMeshRenderer.h"
 
+#include <bit>
 #include <fstream>
 #include <xxh64.hpp>
 
